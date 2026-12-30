@@ -79,12 +79,12 @@ def deinterleave_snac_codes(
 
 
 def build_inference_prompt(tokenizer, voice: str, text: str) -> list[int]:
-    """Build Canopy Labs Orpheus-3B inference prompt token IDs."""
+    """Build Canopy Labs Orpheus-3B inference prompt token IDs ending at SOS_ID."""
     formatted = f"{voice}: {text}" if voice else text
     text_ids = tokenizer(formatted, return_tensors="pt").input_ids[0].tolist()
     if not text_ids or text_ids[0] != BOS_ID:
         text_ids = [BOS_ID] + text_ids
-    return [SOH_ID] + text_ids + [EOT_ID, EOH_ID]
+    return [SOH_ID] + text_ids + [EOT_ID, EOH_ID, SOA_ID, SOS_ID]
 
 
 def build_training_example(
@@ -93,8 +93,8 @@ def build_training_example(
     text: str,
     snac_tokens: Sequence[int],
 ) -> tuple[list[int], list[int]]:
-    """Build (input_ids, labels) with loss masked (-100) before SOS_ID."""
-    prefix = build_inference_prompt(tokenizer, voice, text) + [SOA_ID, SOS_ID]
+    """Build (input_ids, labels) with loss masked (-100) through SOS_ID."""
+    prefix = build_inference_prompt(tokenizer, voice, text)
     target = list(snac_tokens) + [EOS_ID, EOA_ID]
     input_ids = prefix + target
     labels = [-100] * len(prefix) + target

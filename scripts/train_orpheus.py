@@ -13,12 +13,18 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
 from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from prosody.snac_codec import BASE_OFFSET, EOS_ID, SOS_ID, SNACCodec, build_inference_prompt, save_wav_24k
 
 
 class OrpheusSNACDataset(Dataset):
@@ -69,21 +75,56 @@ def evaluate(model, loader: DataLoader, device: str) -> float:
     return total_loss / max(1, count)
 
 
+@torch.inference_mode()
+def generate_sample(model, tokenizer, snac: SNACCodec, voice: str, text: str, out_wav: Path, device: str) -> float:
+    """Synthesize a short eval sample on GPU so every epoch can be A/B listened immediately."""
+    model.eval()
+    model.config.use_cache = True
+    prompt_ids = build_inference_prompt(tokenizer, voice, text)
+    input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    outputs = model.generate(
+        input_ids,
+        max_new_tokens=1200,
+        eos_token_id=EOS_ID,
+        do_sample=True,
+        top_p=0.95,
+        temperature=0.7,
+        repetition_penalty=1.1,
+    )
+    gen_ids = outputs[0][len(prompt_ids):].tolist()
+    if SOS_ID in gen_ids:
+        gen_ids = gen_ids[gen_ids.index(SOS_ID) + 1:]
+    if EOS_ID in gen_ids:
+        gen_ids = gen_ids[:gen_ids.index(EOS_ID)]
+    speech_tokens = [tok for tok in gen_ids if tok >= BASE_OFFSET]
+    audio = snac.decode(speech_tokens)
+    save_wav_24k(out_wav, audio)
+    model.config.use_cache = False
+    model.train()
+    return len(audio) / 24_000.0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Full BF16 fine-tune of Orpheus-3B.")
-    parser.add_argument("--base-model", default="canopylabs/orpheus-3b-0.1-ft")
+    parser.add_argument("--base-model", default="canopylabs/orpheus-3b-0.1-pretrained")
     parser.add_argument("--train-jsonl", type=Path, required=True)
     parser.add_argument("--val-jsonl", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=5)
-    parser.add_argument("--lr", type=float, default=1.5e-5)
+    parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
-    parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--grad-accum", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--max-seq-len", type=int, default=3072)
     parser.add_argument("--use-8bit-adam", action="store_true", help="Use bitsandbytes AdamW8bit to save VRAM")
     parser.add_argument("--hf-repo", default=None, help="Optional HF repo to upload checkpoints to")
+    parser.add_argument("--sample-voice", default="ruckus", help="Voice prefix for per-epoch eval audio sample")
+    parser.add_argument(
+        "--sample-text",
+        default="Well now, hold on just a second there. You telling me this shiny new computer can run artificial intelligence all by itself? Lord have mercy.",
+        help="Prompt text for per-epoch eval audio sample (empty to disable)",
+    )
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "mps"
@@ -132,6 +173,8 @@ def main() -> None:
         flush=True,
     )
 
+    snac_eval = SNACCodec(device="cuda" if device == "cuda" else "cpu") if args.sample_text else None
+
     global_step = 0
     t0 = time.time()
     for epoch in range(1, args.epochs + 1):
@@ -171,18 +214,35 @@ def main() -> None:
         tokenizer.save_pretrained(ckpt_dir)
         print(f"Saved {ckpt_dir}{val_msg}", flush=True)
 
+        sample_wav = None
+        if snac_eval is not None:
+            sample_wav = args.output_dir / "samples" / f"epoch_{epoch}.wav"
+            try:
+                sec = generate_sample(model, tokenizer, snac_eval, args.sample_voice, args.sample_text, sample_wav, device)
+                print(f"Generated sample {sample_wav} ({sec:.2f}s)", flush=True)
+            except Exception as exc:
+                print(f"Sample generation failed on epoch {epoch}: {exc}", flush=True)
+                sample_wav = None
+
         if args.hf_repo:
             from huggingface_hub import HfApi
 
             api = HfApi()
-            api.create_repo(args.hf_repo, repo_type="model", private=True, exist_ok=True)
+            api.create_repo(args.hf_repo, repo_type="model", private=False, exist_ok=True)
             api.upload_folder(
                 folder_path=str(ckpt_dir),
                 repo_id=args.hf_repo,
                 path_in_repo=f"epoch_{epoch}",
                 repo_type="model",
             )
-            print(f"Uploaded epoch_{epoch} -> hf://{args.hf_repo}/epoch_{epoch}", flush=True)
+            if sample_wav is not None and sample_wav.is_file():
+                api.upload_file(
+                    path_or_fileobj=str(sample_wav),
+                    path_in_repo=f"samples/epoch_{epoch}.wav",
+                    repo_id=args.hf_repo,
+                    repo_type="model",
+                )
+            print(f"Uploaded epoch_{epoch} (+ sample) -> hf://{args.hf_repo}/epoch_{epoch}", flush=True)
 
 
 if __name__ == "__main__":
