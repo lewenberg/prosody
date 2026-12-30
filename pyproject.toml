@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prosody"
+version = "0.1.0"
+description = "Expressive full-duplex voice fine-tuning & streaming inference (Orpheus-3B + Canary-Qwen-2.5B + SNAC)"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "transformers>=4.49",
+    "snac==1.2.1",
+    "numpy>=1.26",
+    "soundfile>=0.12",
+    "librosa>=0.10",
+    "aiohttp>=3.9",
+    "huggingface_hub>=0.27",
+]
+
+[project.optional-dependencies]
+train = [
+    "accelerate>=0.34",
+    "bitsandbytes>=0.45",
+    "datasets>=3.0",
+    "demucs>=4.0",
+]
+asr = [
+    "nemo_toolkit[asr]>=2.2",
+]
+
+[tool.setuptools.packages.find]
+include = ["prosody*"]
