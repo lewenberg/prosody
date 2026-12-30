@@ -76,6 +76,24 @@ class CanaryQwenASR:
         return [item.text.strip() if hasattr(item, "text") else str(item).strip() for item in out]
 
     @torch.inference_mode()
+    def encode_audio(self, audio_16k: np.ndarray) -> torch.Tensor:
+        """Extract 12.5 Hz (80 ms/frame) FastConformer encoder states for ConformerTurnHead."""
+        wav = torch.from_numpy(np.asarray(audio_16k, dtype=np.float32)).unsqueeze(0).to(self.device)
+        wav_len = torch.tensor([wav.shape[1]], dtype=torch.long, device=self.device)
+
+        if self._is_salm:
+            fe = self.model.perception.preprocessor
+            enc = self.model.perception.encoder
+        else:
+            fe = self.model.preprocessor
+            enc = self.model.encoder
+
+        mel, mel_len = fe(input_signal=wav, length=wav_len)
+        enc_out, _ = enc(audio_signal=mel, length=mel_len)
+        # NeMo FastConformer outputs [B, D, T] at 8x subsampling (10 ms * 8 = 80 ms = 12.5 Hz)
+        return enc_out.transpose(1, 2).contiguous()
+
+    @torch.inference_mode()
     def transcribe_audio(self, audio: np.ndarray, sample_rate: int = 24_000) -> str:
         tmp_path = _write_temp_wav_16k(audio, sample_rate)
         try:

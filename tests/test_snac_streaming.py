@@ -19,6 +19,7 @@ from prosody.snac_codec import (
     interleave_snac_codes,
 )
 from prosody.streaming_orpheus import clean_for_orpheus
+from prosody.turn_head import ConformerTurnConfig, ConformerTurnHead
 
 
 class _DummyTokenizer:
@@ -80,9 +81,24 @@ def test_clean_for_orpheus_keeps_tags_strips_stage_directions():
     assert clean_for_orpheus(s) == "<gasp> Wait—don't walk away! <sigh>"
 
 
+def test_conformer_turn_head_shape_and_causality():
+    head = ConformerTurnHead(ConformerTurnConfig(encoder_dim=64, d_model=32, n_heads=4, n_layers=2)).eval()
+    enc = torch.randn(1, 16, 64)
+    mic = torch.rand(1, 16, 1)
+    spk = torch.rand(1, 16, 1)
+    with torch.inference_mode():
+        out1 = head(enc, mic, spk)
+        assert out1.shape == (1, 16, 4)
+        enc_mod = enc.clone()
+        enc_mod[:, 10:, :] += 5.0
+        out2 = head(enc_mod, mic, spk)
+        assert torch.allclose(out1[:, :10, :], out2[:, :10, :], atol=1e-5)
+
+
 if __name__ == "__main__":
     test_snac_interleave_roundtrip()
     test_training_example_loss_masking()
     test_streaming_snac_decoder_emits_and_flushes()
     test_clean_for_orpheus_keeps_tags_strips_stage_directions()
+    test_conformer_turn_head_shape_and_causality()
     print("ALL_PROSODY_TESTS_PASS")

@@ -1,6 +1,6 @@
 # prosody
 
-Full-duplex expressive character voice stack built around a **full BF16 fine-tune of `canopylabs/orpheus-3b-0.1-ft`**, paired with **`nvidia/canary-qwen-2.5b`** (Ears), **`Huihui-Qwen3.5-9B-abliterated`** (Brain), and your trained 4-way echo-proof **`DuplexTurnHead`** (`freeze_omni_turn_4way.pt`).
+Full-duplex expressive character voice stack built around a **full BF16 fine-tune of `canopylabs/orpheus-3b-0.1-ft`**, paired with a **single shared `nvidia/canary-qwen-2.5b`** (powering both the 12.5 Hz `ConformerTurnHead` and Ears ASR—**zero Whisper**), and **`Huihui-Qwen3.5-9B-abliterated`** (Brain).
 
 Designed for **1× RTX PRO 6000 Blackwell (96 GB, ~1.8 TB/s)** with zero quantization compromises and **~330 ms** end-to-end voice-to-voice latency.
 
@@ -10,29 +10,29 @@ Designed for **1× RTX PRO 6000 Blackwell (96 GB, ~1.8 TB/s)** with zero quantiz
 
 ```text
 Mic (24 kHz, 80 ms frames)
-  ├─► [Turn-Taking — 12.5 Hz]  Whisper-small encoder + 4-way DuplexTurnHead (freeze_omni_turn_4way.pt)
-  │      • Outputs LISTEN / SPEAK / YIELD / BACKCHANNEL (~20 ms on CUDA)
-  │      • On YIELD → aborts both vLLM streams (<15 ms) + flushes audio queue
-  │
-  └─► [Ears — on SPEAK]        nvidia/canary-qwen-2.5b (BF16, ~75 ms)
-         │  punctuated text (nails slang, drawl, names)
-         ▼
-      [Brain — vLLM #1]        vanch007/Huihui-Qwen3.5-9B-abliterated (BF16 + prefix cache, ~95 ms to 1st clause)
-         │  streams dialogue + <laugh> <chuckle> <sigh> <gasp> <groan>
-         │  early first-clause flush at 5–7 words
-         ▼
-      [Mouth — vLLM #2]        Orpheus-3B fine-tune (full BF16 + CUDA graphs, ~220 tok/s, ~140 ms TTFA)
-         │  streams every 14–28 SNAC tokens (sliding window + 5 ms crossfade)
-         ▼
-      [Vocoder — CUDA]         hubertsiuzdak/snac_24khz (~6 ms) → 24 kHz WebSocket audio out
+  └─► [Shared FastConformer Encoder — nvidia/canary-qwen-2.5b (12.5 Hz native)]
+        ├─► [Turn-Taking — 7M]  ConformerTurnHead (conformer_turn_4way.pt)
+        │      • Outputs LISTEN / SPEAK / YIELD / BACKCHANNEL (~15 ms on CUDA)
+        │      • On YIELD → aborts both vLLM streams (<15 ms) + flushes audio queue
+        │
+        └─► [Ears — on SPEAK]   Canary-Qwen-2.5B decoder (BF16, ~60 ms)
+               │  punctuated text (nails slang, drawl, names)
+               ▼
+            [Brain — vLLM #1]   vanch007/Huihui-Qwen3.5-9B-abliterated (BF16 + prefix cache, ~95 ms to 1st clause)
+               │  streams dialogue + <laugh> <chuckle> <sigh> <gasp> <groan>
+               │  early first-clause flush at 5–7 words
+               ▼
+            [Mouth — vLLM #2]   Orpheus-3B fine-tune (full BF16 + CUDA graphs, ~220 tok/s, ~140 ms TTFA)
+               │  streams every 14–28 SNAC tokens (sliding window + 5 ms crossfade)
+               ▼
+            [Vocoder — CUDA]    hubertsiuzdak/snac_24khz (~6 ms) → 24 kHz WebSocket audio out
 ```
 
 ### Resource & Latency Budget (1× RTX PRO 6000 — 96 GB)
 
 | Component | Model | State | VRAM | Latency / Speed |
 | --- | --- | --- | --- | --- |
-| **Turn-Taking** | `Whisper-small` enc + `freeze_omni_turn_4way.pt` | Frozen | ~0.6 GB | ~20 ms/frame (12.5 Hz) |
-| **Ears (ASR)** | `nvidia/canary-qwen-2.5b` (alt: `nvidia/parakeet-tdt-0.6b-v3`) | Frozen | ~5.0 GB | ~75 ms/turn (~20 ms w/ Parakeet) |
+| **Shared Ears + Turn** | `nvidia/canary-qwen-2.5b` + 7M `ConformerTurnHead` | Frozen enc / **Trained head** | ~5.1 GB | ~15 ms turn / ~75 ms ASR |
 | **Brain (LLM)** | `Huihui-Qwen3.5-9B-abliterated` (vLLM BF16) | Frozen | ~22.0 GB | ~95 ms to 1st 6-word clause |
 | **Mouth (TTS)** | `canopylabs/orpheus-3b-0.1-ft` (full BF16 fine-tune, vLLM) | **Trained** | ~8.6 GB | ~220 tok/s (2.5–3× RT), ~140 ms TTFA |
 | **Vocoder** | `hubertsiuzdak/snac_24khz` (CUDA) | Frozen | ~0.2 GB | ~6 ms/chunk |
