@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Train the 4-way echo-proof ConformerTurnHead on JOSIE-Live-0-Duplex-180H.
 
-Uses nvidia/canary-qwen-2.5b's frozen FastConformer encoder (12.5 Hz native!)
-so one single encoder powers both turn-taking/barge-in and ASR (zero Whisper).
+Uses nvidia/canary-qwen-2.5b's frozen FastConformer encoder (12.5 Hz native)
+so one shared encoder powers both turn-taking/barge-in and ASR.
 """
 
 from __future__ import annotations

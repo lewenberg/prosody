@@ -1,6 +1,6 @@
-"""4-way causal DuplexTurnHead on top of Canary-Qwen-2.5B's FastConformer encoder.
+"""4-way causal ConformerTurnHead on top of Canary-Qwen-2.5B's FastConformer encoder.
 
-Replaces the Whisper-small encoder so one single FastConformer encoder powers both:
+One shared FastConformer encoder powers both:
   - 12.5 Hz turn-taking & echo-proof barge-in (LISTEN / SPEAK / YIELD / BACKCHANNEL)
   - High-accuracy ASR transcription on SPEAK
 """

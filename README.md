@@ -1,6 +1,6 @@
 # prosody
 
-Full-duplex expressive character voice stack built around a **full BF16 fine-tune of `canopylabs/orpheus-3b-0.1-ft`**, paired with a **single shared `nvidia/canary-qwen-2.5b`** (powering both the 12.5 Hz `ConformerTurnHead` and Ears ASR—**zero Whisper**), and **`Huihui-Qwen3.5-9B-abliterated`** (Brain).
+Full-duplex expressive character voice stack built around a **full BF16 fine-tune of `canopylabs/orpheus-3b-0.1-ft`**, paired with a **single shared `nvidia/canary-qwen-2.5b`** (powering both the 12.5 Hz `ConformerTurnHead` and Ears ASR), and **`Huihui-Qwen3.5-9B-abliterated`** (Brain).
 
 Designed for **1× RTX PRO 6000 Blackwell (96 GB, ~1.8 TB/s)** with zero quantization compromises and **~330 ms** end-to-end voice-to-voice latency.
 
@@ -55,12 +55,14 @@ Most TTS models sound monotone because standard pipelines aggressively VAD-trim 
 ## Repo Layout
 
 - `prosody/snac_codec.py` — Orpheus special token IDs, 7-token SNAC interleaving/de-interleaving, prompt builder + loss-masking helper, and **sliding-window streaming SNAC decoder** with 5 ms crossfade.
-- `prosody/streaming_orpheus.py` — Drop-in `StreamingOrpheusMouth` (same async interface as `phonon-duplex`'s `StreamingPhononMouth`: early first-clause flush, SSE streaming from localhost `vLLM`, <15 ms barge-in cancel).
-- `prosody/canary_asr.py` — Drop-in `CanaryQwenASR` (supports `nvidia/canary-qwen-2.5b` or `nvidia/parakeet-tdt-0.6b-v3` for both live single-turn Ears and batched offline transcription).
+- `prosody/turn_head.py` — 7M 4-way causal `ConformerTurnHead` (`LISTEN / SPEAK / YIELD / BACKCHANNEL`) on Canary-Qwen's 12.5 Hz FastConformer encoder.
+- `prosody/streaming_orpheus.py` — Drop-in `StreamingOrpheusMouth` (early first-clause flush, SSE streaming from localhost `vLLM`, <15 ms barge-in cancel).
+- `prosody/canary_asr.py` — Drop-in `CanaryQwenASR` (`nvidia/canary-qwen-2.5b` or `nvidia/parakeet-tdt-0.6b-v3` with shared `encode_audio()` for `ConformerTurnHead` + ASR transcription).
 - `scripts/prep_dataset.py` — Data prep pipeline: `ffmpeg` 24 kHz mono → optional Demucs vocal isolation → pause-preserving chunking → ASR transcription (or existing `.txt`/manifest) → `snac_24khz` pre-tokenization into `train.jsonl` + `val.jsonl`.
 - `scripts/train_orpheus.py` — Full BF16 fine-tune of `canopylabs/orpheus-3b-0.1-ft` with gradient checkpointing, epoch 1–5 checkpointing, and optional auto-upload to Hugging Face.
+- `scripts/train_turn_head.py` — Trains the 7M echo-proof 4-way `ConformerTurnHead` on 180h JOSIE using Canary's frozen FastConformer encoder (~20 min on GPU).
 - `scripts/run_orpheus.py` — Local MPS/CUDA one-shot synthesis & multi-epoch A/B listening tool.
-- `tests/test_snac_streaming.py` — Unit tests for SNAC interleaving, streaming crossfade continuity, and loss-masked prompt packing.
+- `tests/test_snac_streaming.py` — Unit tests for SNAC interleaving, streaming crossfade continuity, loss-masked prompt packing, and `ConformerTurnHead` causality.
 
 ---
 
@@ -104,7 +106,17 @@ python scripts/train_orpheus.py \
 ```
 *(Saves `epoch_1` through `epoch_5`. Listen to all 5 on held-out + unseen modern lines—Epoch 2 or 3 is typically the sweet spot.)*
 
-### 4. Serve live on RTX PRO 6000 (`vLLM` + `StreamingOrpheusMouth`)
+### 4. Train 4-way `ConformerTurnHead` on Canary's encoder (~20 min on cached 180h JOSIE)
+```bash
+python scripts/train_turn_head.py \
+  --data-dir /mnt/data/raw_josie \
+  --asr-model nvidia/canary-qwen-2.5b \
+  --output checkpoints/conformer_turn_4way.pt \
+  --steps 2000 \
+  --hf-repo lewenberg/orpheus-3b-ruckus
+```
+
+### 5. Serve live on RTX PRO 6000 (`vLLM` + `StreamingOrpheusMouth`)
 ```bash
 # Terminal 1 — Brain LLM
 vllm serve vanch007/Huihui-Qwen3.5-9B-abliterated --dtype bfloat16 --enable-prefix-caching --port 8001
