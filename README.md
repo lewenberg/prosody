@@ -58,6 +58,7 @@ Most TTS models sound monotone because standard pipelines aggressively VAD-trim 
 - `prosody/turn_head.py` — 7M 4-way causal `ConformerTurnHead` (`LISTEN / SPEAK / YIELD / BACKCHANNEL`) on Canary-Qwen's 12.5 Hz FastConformer encoder.
 - `prosody/streaming_orpheus.py` — Drop-in `StreamingOrpheusMouth` (early first-clause flush, SSE streaming from localhost `vLLM`, <15 ms barge-in cancel).
 - `prosody/canary_asr.py` — Drop-in `CanaryQwenASR` (`nvidia/canary-qwen-2.5b` or `nvidia/parakeet-tdt-0.6b-v3` with shared `encode_audio()` for `ConformerTurnHead` + ASR transcription).
+- `characters/README.md` — High-precision character data curation pipeline (YouTube audio download → Demucs vocal separation → ElevenLabs Scribe v3 diarized timestamps → pause-intact slicing & dedup → `pyannote/wespeaker-voxceleb-resnet34-LM` acoustic voiceprint scoring → cutoff spot-check), with `characters/ruckus/urls.txt` as the first character.
 - `scripts/prep_dataset.py` — Data prep pipeline: `ffmpeg` 24 kHz mono → optional Demucs vocal isolation → pause-preserving chunking → ASR transcription (or existing `.txt`/manifest) → `snac_24khz` pre-tokenization into `train.jsonl` + `val.jsonl`.
 - `scripts/train_orpheus.py` — Full BF16 fine-tune of `canopylabs/orpheus-3b-0.1-ft` with gradient checkpointing, epoch 1–5 checkpointing, and optional auto-upload to Hugging Face.
 - `scripts/train_turn_head.py` — Trains the 7M echo-proof 4-way `ConformerTurnHead` on 180h JOSIE using Canary's frozen FastConformer encoder (~20 min on GPU).
