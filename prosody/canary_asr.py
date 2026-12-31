@@ -15,6 +15,10 @@ from typing import Sequence
 import numpy as np
 import torch
 
+# PyTorch 2.11+ removed torch.jit.script, which NeMo imports as a decorator.
+if not hasattr(torch.jit, "script"):
+    torch.jit.script = lambda fn, *args, **kwargs: fn
+
 
 def _write_temp_wav_16k(audio: np.ndarray, sample_rate: int) -> str:
     if sample_rate != 16_000:

@@ -76,9 +76,9 @@ def test_streaming_snac_decoder_emits_and_flushes():
     assert tail is not None and len(tail) == 2048
 
 
-def test_clean_for_orpheus_keeps_tags_strips_stage_directions():
-    s = "*clears throat* <gasp> Wait—don't walk away! *laughs loudly* <sigh>"
-    assert clean_for_orpheus(s) == "<gasp> Wait—don't walk away! <sigh>"
+def test_clean_for_orpheus_normalizes_to_training_charset():
+    s = "*clears throat* <laugh> Wait—don’t walk away... *laughs loudly* <sigh> 🔥"
+    assert clean_for_orpheus(s) == "Wait, don't walk away,"
 
 
 def test_conformer_turn_head_shape_and_causality():
@@ -99,6 +99,6 @@ if __name__ == "__main__":
     test_snac_interleave_roundtrip()
     test_training_example_loss_masking()
     test_streaming_snac_decoder_emits_and_flushes()
-    test_clean_for_orpheus_keeps_tags_strips_stage_directions()
+    test_clean_for_orpheus_normalizes_to_training_charset()
     test_conformer_turn_head_shape_and_causality()
     print("ALL_PROSODY_TESTS_PASS")

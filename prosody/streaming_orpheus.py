@@ -19,6 +19,7 @@ from transformers import AutoTokenizer
 
 from .snac_codec import (
     BASE_OFFSET,
+    EOA_ID,
     EOS_ID,
     SOS_ID,
     SNACCodec,
@@ -26,16 +27,42 @@ from .snac_codec import (
     build_inference_prompt,
 )
 
-# Preserve Orpheus expressive tags while stripping markdown / stray *stage directions*.
-_ORPHEUS_TAGS = {"<laugh>", "<chuckle>", "<sigh>", "<gasp>", "<groan>", "<cough>", "<yawn>", "<sniffle>"}
-_STAGE_DIR_RE = re.compile(r"\*[^*]+\*")
-_FIRST_CLAUSE_RE = re.compile(r"[,;:\u2014\-!?\.]+")
+# Strict text normalizer matching the exact character set in Ruckus training data:
+# Letters, digits, space, and: ! " % ' , - . : ?
+# Strips all <...> tags (including <laugh>), ellipses (... / …), em/en dashes, markdown, emojis, etc.
+_TAG_RE = re.compile(r"<[^>]+>")
+_STAGE_DIR_RE = re.compile(r"\*[^*]+\*|\[[^\]]+\]|\([^)]+\)")
+_ELLIPSIS_RE = re.compile(r"\u2026|\.{2,}")
+_ALLOWED_RE = re.compile(r"[^A-Za-z0-9 !\"%',\-.:?]")
+_FIRST_CLAUSE_RE = re.compile(r"[,:\-!?\.]+")
 _SENTENCE_END_RE = re.compile(r"[!?\.\n]+")
 
 
 def clean_for_orpheus(text: str) -> str:
-    text = _STAGE_DIR_RE.sub("", text)
+    """Normalize LLM output to strictly the characters present in the Ruckus training set."""
+    text = _TAG_RE.sub(" ", text)
+    text = _STAGE_DIR_RE.sub(" ", text)
+    # Normalize unicode punctuation to ASCII training-set equivalents
+    text = (
+        text.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2014", ", ")
+        .replace("\u2013", ", ")
+        .replace(";", ", ")
+    )
+    # Remove all ellipses (... and …)
+    text = _ELLIPSIS_RE.sub(", ", text)
+    # Drop any remaining characters not present in the training data
+    text = _ALLOWED_RE.sub("", text)
+    # Clean up punctuation spacing and duplicate commas/periods
+    text = re.sub(r"\s+([,!?.:])", r"\1", text)
+    text = re.sub(r",\s*([,!?.:])", r"\1", text)
+    text = re.sub(r"([!?.:,]){2,}", r"\1", text)
     text = re.sub(r"\s+", " ", text).strip()
+    # Strip orphan leading punctuation left behind after tag removal
+    text = re.sub(r"^[,.:;!\-\s]+", "", text).strip()
     return text
 
 
@@ -46,11 +73,11 @@ class StreamingOrpheusMouth:
         self,
         *,
         vllm_url: str = "http://127.0.0.1:8002",
-        model_name: str = "canopylabs/orpheus-3b-0.1-ft",
+        model_name: str = "lewenberg/orpheus-3b-ruckus",
         tokenizer_path: str | None = None,
         voice: str = "ruckus",
-        temperature: float = 0.75,
-        top_p: float = 0.95,
+        temperature: float = 0.50,
+        top_p: float = 0.85,
         repetition_penalty: float = 1.1,
         max_tokens: int = 1200,
         snac_device: str | None = None,
@@ -130,7 +157,7 @@ class StreamingOrpheusMouth:
             "temperature": self.temperature,
             "top_p": self.top_p,
             "repetition_penalty": self.repetition_penalty,
-            "stop_token_ids": [EOS_ID],
+            "stop_token_ids": [EOS_ID, EOA_ID],
             "stream": True,
             "skip_special_tokens": False,
             "return_tokens_as_token_ids": True,
@@ -139,10 +166,11 @@ class StreamingOrpheusMouth:
         decoder = StreamingSNACDecoder(
             self.snac.decode,
             min_first_frames=4,
-            chunk_frames=2,
+            chunk_frames=4,
             context_frames=2,
         )
-        seen_sos = False
+        # build_inference_prompt already terminates with [SOA_ID, SOS_ID], so
+        # completion tokens begin directly with SNAC audio tokens (>= BASE_OFFSET).
         own_session = session is None
         sess = session or aiohttp.ClientSession()
 
@@ -171,12 +199,11 @@ class StreamingOrpheusMouth:
 
                     snac_batch: list[int] = []
                     for tid in token_ids:
-                        if tid == EOS_ID:
+                        if tid in (EOS_ID, EOA_ID):
                             break
                         if tid == SOS_ID:
-                            seen_sos = True
                             continue
-                        if seen_sos and tid >= BASE_OFFSET:
+                        if tid >= BASE_OFFSET:
                             snac_batch.append(tid)
 
                     if snac_batch:
