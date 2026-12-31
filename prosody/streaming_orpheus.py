@@ -94,7 +94,10 @@ class StreamingOrpheusMouth:
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path or model_name)
         except ValueError:
-            self.tokenizer = AutoTokenizer.from_pretrained("canopylabs/orpheus-3b-0.1-pretrained")
+            from huggingface_hub import hf_hub_download
+            from transformers import PreTrainedTokenizerFast
+            tok_file = hf_hub_download(tokenizer_path or model_name, "tokenizer.json")
+            self.tokenizer = PreTrainedTokenizerFast(tokenizer_file=tok_file)
         self.snac = SNACCodec(device=snac_device)
         # Warm up SNAC CUDA kernels at startup so Turn 1 never hits a 5s JIT freeze
         try:
