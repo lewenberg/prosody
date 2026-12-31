@@ -1,0 +1,56 @@
+# Prosody 12.5 Hz Full-Duplex Runtime Image for NVIDIA RTX PRO 6000 Blackwell (sm_120)
+#
+# Captures all OS, CUDA, Triton, and isolated-venv fixes verified on Vast.ai Blackwell:
+#   - Base: CUDA 12.8 + cuDNN 9 + PyTorch 2.7.1 devel (includes gcc/g++ for Triton JIT & CUDA graphs)
+#   - System Python: serve_duplex.py (Whisper large-v3-turbo, 4-way DuplexTurnHead, SNAC, CPU Zipformer)
+#   - Isolated /opt/vllm_venv: vLLM 0.36.0 (with its own torch/transformers so it never clashes with serve_duplex)
+#   - Pre-installed system tools: git, curl, ffmpeg, libsndfile1, gcc, g++
+#
+# Build & push (from repo root):
+#   docker build -f docker/Dockerfile.blackwell -t <dockerhub-user>/prosody-blackwell:latest .
+#   docker push <dockerhub-user>/prosody-blackwell:latest
+
+FROM pytorch/pytorch:2.7.1-cuda12.8-cudnn9-devel
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/workspace/hf_cache \
+    HF_HUB_ENABLE_HF_TRANSFER=0 \
+    VLLM_VENV=/opt/vllm_venv \
+    PATH="/opt/vllm_venv/bin:${PATH}"
+
+# OS packages required for Triton JIT compilation (CUDA graphs), audio I/O, and health checks
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        gcc \
+        g++ \
+        git \
+        curl \
+        ffmpeg \
+        libsndfile1 \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Fast package installer
+RUN pip install --no-cache-dir uv
+
+# System Python dependencies for serve_duplex.py (pinned to verified Blackwell versions)
+RUN uv pip install --system --no-cache \
+        "transformers==4.57.6" \
+        "aiohttp==3.14.5" \
+        "snac==1.2.1" \
+        "scipy==1.17.1" \
+        "sherpa-onnx==2.0.4" \
+        "huggingface-hub==0.36.2"
+
+# Isolated venv for vLLM so its newer torch/transformers stack never conflicts with serve_duplex.py
+RUN uv venv /opt/vllm_venv --python 3.11 && \
+    uv pip install --python /opt/vllm_venv/bin/python --no-cache \
+        "vllm==0.36.0"
+
+# Pre-create workspace directories (mount persistent volume at /workspace/vol if available)
+RUN mkdir -p /workspace/hf_cache /workspace/checkpoints /workspace/prosody
+
+WORKDIR /workspace/prosody
+EXPOSE 8080 8002
