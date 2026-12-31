@@ -98,6 +98,8 @@ async def stream_brain(
     }
     if "gemini" in brain_model.lower():
         payload["reasoning"] = {"effort": "none"}
+    if "qwen" in brain_model.lower():
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     async with session.post(
         f"{brain_url.rstrip('/')}/chat/completions",
         headers=headers,
