@@ -89,19 +89,39 @@ async def stream_brain(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    payload: dict[str, Any] = {
-        "model": brain_model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": 65,
-        "stream": True,
-    }
-    if "gemini" in brain_model.lower():
-        payload["reasoning"] = {"effort": "none"}
-    if "qwen" in brain_model.lower():
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+    # Qwen4 tokenizer_mode in vLLM rejects /v1/chat/completions; use ChatML on /v1/completions
+    use_qwen4_completions = "qwen4" in brain_model.lower()
+    if use_qwen4_completions:
+        parts = []
+        for m in messages:
+            parts.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
+        parts.append("<|im_start|>assistant\n<think>\n\n</think>\n")
+        endpoint = f"{brain_url.rstrip('/')}/completions"
+        payload = {
+            "model": brain_model,
+            "prompt": "".join(parts),
+            "temperature": temperature,
+            "max_tokens": 65,
+            "stop": ["<|im_end|>", "<|endoftext|>"],
+            "stream": True,
+        }
+    else:
+        endpoint = f"{brain_url.rstrip('/')}/chat/completions"
+        payload = {
+            "model": brain_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": 65,
+            "stream": True,
+        }
+        if "gemini" in brain_model.lower():
+            payload["reasoning"] = {"effort": "none"}
+        if "qwen" in brain_model.lower():
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+
     async with session.post(
-        f"{brain_url.rstrip('/')}/chat/completions",
+        endpoint,
         headers=headers,
         json=payload,
         timeout=aiohttp.ClientTimeout(total=60),
@@ -120,7 +140,10 @@ async def stream_brain(
             choices = obj.get("choices") or []
             if not choices:
                 continue
-            delta = (choices[0].get("delta") or {}).get("content")
+            if use_qwen4_completions:
+                delta = choices[0].get("text")
+            else:
+                delta = (choices[0].get("delta") or {}).get("content")
             if delta:
                 yield delta
 
