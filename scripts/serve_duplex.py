@@ -28,6 +28,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ sys.path.insert(0, str(ROOT))
 
 from prosody.streaming_asr import DEFAULT_ZIPFORMER_REPO, StreamingZipformerASR
 from prosody.streaming_orpheus import StreamingOrpheusMouth, clean_for_orpheus
+from prosody.telemetry import GPUMonitor, ServerSessionRecorder
 from prosody.whisper_turn_head import (
     FRAME_HZ,
     TURN_BACKCHANNEL,
@@ -87,13 +89,15 @@ async def stream_brain(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    payload = {
+    payload: dict[str, Any] = {
         "model": brain_model,
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": 220,
+        "max_tokens": 65,
         "stream": True,
     }
+    if "gemini" in brain_model.lower():
+        payload["reasoning"] = {"effort": "none"}
     async with session.post(
         f"{brain_url.rstrip('/')}/chat/completions",
         headers=headers,
@@ -209,17 +213,55 @@ class DuplexSession:
         self.turn_engine = turn_engine
         self.zipformer = zipformer
         self.is_4way = bool(turn_engine and turn_engine.is_4way)
-        self.pcm_q = BufferedPCMQueue(prebuffer_frames=3)
+        self.pcm_q = BufferedPCMQueue(prebuffer_frames=2)
         self._gpu_lock = threading.Lock()
         self._turn_task: asyncio.Task | None = None
         self._cancel_event = asyncio.Event()
         self._token_out: deque[str] = deque()
+        self._events_out: deque[dict[str, Any]] = deque()
         self._pending_clear = False
+        self.recorder: ServerSessionRecorder | None = None
+        self.session_id: str = ""
+        self.turn_counter: int = 0
+        self.active_turn_idx: int | None = None
+        self.active_turn_spoken_frames: int = 0
+        self.active_turn_total_audio_ms: float = 0.0
+        self.active_turn_start_t_ms: float = 0.0
+        self.user_speech_start_t_ms: float | None = None
+        self.user_speech_end_t_ms: float | None = None
+        self._in_user_speech: bool = False
         self.reset()
+
+    @property
+    def session_t_ms(self) -> float:
+        return round(self.frame_idx * (1000.0 / FRAME_HZ), 2)
+
+    def _emit_event(self, event_type: str, payload: dict[str, Any], t_ms: float | None = None) -> None:
+        ts = self.session_t_ms if t_ms is None else round(t_ms, 2)
+        ev = {"type": "telemetry", "event": event_type, "t_ms": ts, "frame": self.frame_idx, **payload}
+        self._events_out.append(ev)
+        if self.recorder is not None:
+            self.recorder.log_event(ts, event_type, payload)
+
+    def close_recorder(self) -> None:
+        if self.recorder is not None:
+            self.recorder.close()
+            self.recorder = None
 
     def reset(self, persona: str | None = None, temp_text: float = 0.8) -> None:
         self._cancel_sync()
+        self.close_recorder()
+        self.session_id = uuid.uuid4().hex[:12]
+        self.turn_counter = 0
+        self.active_turn_idx = None
+        self.active_turn_spoken_frames = 0
+        self.active_turn_total_audio_ms = 0.0
+        self.active_turn_start_t_ms = 0.0
+        self.user_speech_start_t_ms = None
+        self.user_speech_end_t_ms = None
+        self._in_user_speech = False
         self.persona = (persona or self.ctx["default_prompt"]).strip()
+        self.brain_model = self.ctx["brain_model"]
         self.temp_text = temp_text
         self.history: list[dict[str, str]] = []
         self.frame_idx = 0
@@ -242,9 +284,13 @@ class DuplexSession:
         self.last_probs = [1.0] + [0.0] * (n_states - 1)
         self.last_live_asr = ""
         self._token_out.clear()
+        self._events_out.clear()
         self._pending_clear = True
         if self.zipformer is not None:
             self.zipformer.reset()
+        telemetry_dir = self.ctx.get("telemetry_dir")
+        if telemetry_dir is not None:
+            self.recorder = ServerSessionRecorder(Path(telemetry_dir), self.session_id, sr=SR)
 
     def _cancel_sync(self) -> None:
         self._cancel_event.set()
@@ -261,29 +307,74 @@ class DuplexSession:
         task_active = self._turn_task is not None and not self._turn_task.done()
         return task_active or self.pcm_q.has_audio
 
-    def _launch_turn(self, user_text: str | None = None, audio_16k: np.ndarray | None = None) -> None:
+    def _launch_turn(
+        self,
+        user_text: str | None = None,
+        audio_16k: np.ndarray | None = None,
+        trigger_reason: str = "manual_text",
+        live_asr_at_trigger: str = "",
+    ) -> None:
         if (not user_text or not user_text.strip()) and (audio_16k is None or audio_16k.size == 0):
             return
         self._cancel_sync()
         self._pending_clear = False
         self._cancel_event.clear()
         self.pcm_q.start_turn()
-        self._turn_task = asyncio.create_task(self._run_turn(user_text=user_text, audio_16k=audio_16k))
+        self.turn_counter += 1
+        turn_idx = self.turn_counter
+        self.active_turn_idx = turn_idx
+        self.active_turn_spoken_frames = 0
+        self.active_turn_total_audio_ms = 0.0
+        self.active_turn_start_t_ms = self.session_t_ms
+        t_u_start = self.user_speech_start_t_ms
+        t_u_end = self.user_speech_end_t_ms or self.session_t_ms
+        self.user_speech_start_t_ms = None
+        self.user_speech_end_t_ms = None
+        self._emit_event(
+            "turn_start",
+            {
+                "turn_idx": turn_idx,
+                "trigger_reason": trigger_reason,
+                "t_user_speech_start_ms": t_u_start,
+                "t_user_speech_end_ms": t_u_end,
+                "live_asr_at_trigger": live_asr_at_trigger,
+            },
+        )
+        self._turn_task = asyncio.create_task(
+            self._run_turn(
+                turn_idx=turn_idx,
+                t_user_speech_end_ms=t_u_end,
+                user_text=user_text,
+                audio_16k=audio_16k,
+            )
+        )
 
-    async def _run_turn(self, user_text: str | None = None, audio_16k: np.ndarray | None = None) -> None:
+    async def _run_turn(
+        self,
+        turn_idx: int,
+        t_user_speech_end_ms: float,
+        user_text: str | None = None,
+        audio_16k: np.ndarray | None = None,
+    ) -> None:
         t_start = time.perf_counter()
         whisper_asr: WhisperLargeASR | None = self.ctx.get("whisper_asr")
         stt_tag = ""
+        asr_ms: float | None = None
+        asr_audio_ms: float | None = round(audio_16k.size / 16000.0 * 1000.0, 1) if audio_16k is not None else None
         if audio_16k is not None and whisper_asr is not None:
             t_asr = time.perf_counter()
             transcribed = await asyncio.to_thread(whisper_asr.transcribe, audio_16k)
-            asr_ms = (time.perf_counter() - t_asr) * 1000.0
+            asr_ms = round((time.perf_counter() - t_asr) * 1000.0, 1)
             if self._cancel_event.is_set():
                 return
             # When GPU Whisper is enabled, never fall back to mangled Zipformer text
             user_text = transcribed
             stt_tag = f" ({asr_ms:.0f}ms)"
         user_text = (user_text or "").strip()
+        self._emit_event(
+            "asr_done",
+            {"turn_idx": turn_idx, "asr_ms": asr_ms, "asr_audio_ms": asr_audio_ms, "user_text": user_text},
+        )
         if not user_text:
             self.pcm_q.mark_turn_finished()
             return
@@ -299,9 +390,18 @@ class DuplexSession:
         clause_q: asyncio.Queue[str | None] = asyncio.Queue()
         full_reply: list[str] = []
         ttfa_logged = False
+        first_clause_logged = False
+        mouth_t0: float | None = None
+        total_asst_samples = 0
+
+        mouth_metrics: dict[str, float] = {}
+
+        # Track whether we have already flushed the first quick clause; after that,
+        # let the rest of the reply coalesce so Orpheus runs 1 continuous stream with ZERO inter-clause gaps!
+        first_clause_sent = False
 
         async def mouth_worker():
-            nonlocal ttfa_logged
+            nonlocal ttfa_logged, mouth_t0, total_asst_samples
             if mouth is None:
                 while True:
                     c = await clause_q.get()
@@ -311,17 +411,70 @@ class DuplexSession:
                 while not self._cancel_event.is_set():
                     clause = await clause_q.get()
                     if clause is None:
-                        return
-                    async for pcm in mouth.synthesize_stream(clause, session=sess):
+                        break
+                    # Coalesce any additional clauses already waiting in clause_q into ONE continuous Orpheus call!
+                    parts = [clause]
+                    got_eos = False
+                    while not clause_q.empty():
+                        nxt = clause_q.get_nowait()
+                        if nxt is None:
+                            got_eos = True
+                            break
+                        parts.append(nxt)
+                    merged_clause = " ".join(parts).strip()
+                    if mouth_t0 is None:
+                        mouth_t0 = time.perf_counter()
+                    async for pcm in mouth.synthesize_stream(merged_clause, session=sess, metrics=mouth_metrics):
                         if self._cancel_event.is_set():
                             return
+                        total_asst_samples += int(pcm.size)
+                        self.active_turn_total_audio_ms = round(total_asst_samples / SR * 1000.0, 1)
                         if not ttfa_logged:
                             ttfa_logged = True
-                            ms = (time.perf_counter() - t_start) * 1000.0
-                            print(f"[Turn] TTFA {ms:.0f} ms for: {user_text!r}", flush=True)
+                            ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+                            e2e_ms = round(self.session_t_ms - t_user_speech_end_ms, 1)
+                            print(f"[Turn {turn_idx}] TTFA {ms:.0f} ms (e2e {e2e_ms:.0f} ms) for: {user_text!r}", flush=True)
+                            self._emit_event(
+                                "mouth_first_audio",
+                                {
+                                    "turn_idx": turn_idx,
+                                    "t_asst_audio_start_ms": self.session_t_ms,
+                                    "mouth_ttfa_ms": ms,
+                                    "e2e_latency_ms": max(ms, e2e_ms),
+                                    "mouth_tok_ms": round(mouth_metrics.get("tok_ms", 0.0), 2),
+                                    "vllm_ttft_ms": round(mouth_metrics.get("vllm_ttft_ms", 0.0), 1),
+                                },
+                            )
                         self.pcm_q.push(pcm)
+                    if got_eos:
+                        break
+            if mouth_t0 is not None and not self._cancel_event.is_set():
+                mouth_total_ms = round((time.perf_counter() - mouth_t0) * 1000.0, 1)
+                asst_audio_ms = round(total_asst_samples / SR * 1000.0, 1)
+                rtf = round(mouth_total_ms / max(asst_audio_ms, 1.0), 3)
+                vllm_ms = round(mouth_metrics.get("vllm_ms", 0.0), 1)
+                snac_tokens = int(mouth_metrics.get("snac_tokens", 0))
+                tok_s = round(snac_tokens / max(vllm_ms / 1000.0, 0.001), 1) if snac_tokens else 0.0
+                self._emit_event(
+                    "mouth_done",
+                    {
+                        "turn_idx": turn_idx,
+                        "t_asst_audio_end_ms": self.session_t_ms,
+                        "mouth_total_ms": mouth_total_ms,
+                        "asst_audio_ms": asst_audio_ms,
+                        "mouth_rtf": rtf,
+                        "mouth_tok_ms": round(mouth_metrics.get("tok_ms", 0.0), 2),
+                        "vllm_ttft_ms": round(mouth_metrics.get("vllm_ttft_ms", 0.0), 1),
+                        "vllm_ms": vllm_ms,
+                        "snac_decode_ms": round(mouth_metrics.get("snac_decode_ms", 0.0), 1),
+                        "snac_tokens": snac_tokens,
+                        "vllm_tok_per_s": tok_s,
+                    },
+                )
 
         worker_task = asyncio.create_task(mouth_worker())
+        brain_t0 = time.perf_counter()
+        brain_ttft_logged = False
         try:
             async with aiohttp.ClientSession() as sess:
                 raw_reply = ""
@@ -329,7 +482,7 @@ class DuplexSession:
                 async for delta in stream_brain(
                     sess,
                     self.ctx["brain_url"],
-                    self.ctx["brain_model"],
+                    self.brain_model,
                     self.ctx["brain_api_key"],
                     messages,
                     self._cancel_event,
@@ -337,6 +490,16 @@ class DuplexSession:
                 ):
                     if self._cancel_event.is_set():
                         break
+                    if not brain_ttft_logged:
+                        brain_ttft_logged = True
+                        self._emit_event(
+                            "brain_first_token",
+                            {
+                                "turn_idx": turn_idx,
+                                "brain_ttft_ms": round((time.perf_counter() - brain_t0) * 1000.0, 1),
+                                "first_token": delta,
+                            },
+                        )
                     raw_reply += delta
                     # Hold back partial <tag or .. until complete so we never leak raw tags/ellipses
                     if "<" in raw_reply.split(">")[-1] or raw_reply.endswith("."):
@@ -347,9 +510,6 @@ class DuplexSession:
                         prev_clean = cur_clean
                         full_reply.append(clean_delta)
                         self._token_out.append(clean_delta)
-                        if mouth is not None:
-                            for clause in mouth.push_text_delta(clean_delta):
-                                await clause_q.put(clause)
 
                 # Flush any final buffered text once stream ends
                 if not self._cancel_event.is_set():
@@ -358,14 +518,32 @@ class DuplexSession:
                     if rem_delta:
                         full_reply.append(rem_delta)
                         self._token_out.append(rem_delta)
-                        if mouth is not None:
-                            for clause in mouth.push_text_delta(rem_delta):
-                                await clause_q.put(clause)
 
-            if not self._cancel_event.is_set() and mouth is not None:
-                rem = mouth.flush_text()
-                if rem:
-                    await clause_q.put(rem)
+            if not self._cancel_event.is_set():
+                brain_total_ms = round((time.perf_counter() - brain_t0) * 1000.0, 1)
+                clean_reply = "".join(full_reply).strip()
+                self._emit_event(
+                    "brain_done",
+                    {
+                        "turn_idx": turn_idx,
+                        "brain_total_ms": brain_total_ms,
+                        "asst_text_raw": raw_reply.strip(),
+                        "asst_text_clean": clean_reply,
+                    },
+                )
+                # Option A: Single-pass Orpheus synthesis — send whole 1-2 sentence reply in ONE call
+                # (zero mid-sentence splits, zero prosody jump-cuts, zero inter-clause dropouts!)
+                if mouth is not None and clean_reply:
+                    first_clause_logged = True
+                    self._emit_event(
+                        "mouth_first_clause",
+                        {
+                            "turn_idx": turn_idx,
+                            "mouth_first_clause_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+                            "clause": clean_reply,
+                        },
+                    )
+                    await clause_q.put(clean_reply)
             await clause_q.put(None)
             await worker_task
 
@@ -385,13 +563,18 @@ class DuplexSession:
         """Synchronous 80 ms DSP + Zipformer + 4-way DuplexTurnHead step (run in worker thread)."""
         t0 = time.perf_counter()
         u_16k_raw = resample_24k_to_16k(user_frame_24k)
+        resample_ms = (time.perf_counter() - t0) * 1000.0
         u_rms_raw = float(np.sqrt(np.mean(u_16k_raw * u_16k_raw) + 1e-10))
 
         asst_frame_24k = self.pcm_q.pop_frame_80ms()
+        if self.recorder is not None:
+            self.recorder.write_frame(user_frame_24k, asst_frame_24k)
         a_rms_raw = float(np.sqrt(np.mean(asst_frame_24k * asst_frame_24k) + 1e-10))
         a_rms_norm = float(np.clip((math.log10(a_rms_raw + 1e-6) + 5.0) / 4.5, 0.0, 1.0))
 
         is_speaking_now = self.is_speaking_now
+        if is_speaking_now and a_rms_raw > 0.002:
+            self.active_turn_spoken_frames += 1
 
         # Adaptive noise floor & AGC (boosts quiet built-in laptop mics for Zipformer + TurnHead)
         if (not is_speaking_now) and u_rms_raw < self.mic_floor_ema * 2.0 + 0.0015:
@@ -415,9 +598,9 @@ class DuplexSession:
         )
         self.aux_history.append(aux_t)
 
-        # Track speaker echo tail: MacBook speaker keeps playing queued frames ~500-700ms after server finishes
-        if is_speaking_now:
-            self.post_speech_tail = 10  # 800 ms acoustic tail guard
+        # Track speaker echo tail: browser outQueue (up to 800ms) + macOS CoreAudio buffer (~350ms)
+        if is_speaking_now or a_rms_raw > 0.002:
+            self.post_speech_tail = 16  # 1,280 ms acoustic tail guard
         elif self.post_speech_tail > 0:
             self.post_speech_tail -= 1
 
@@ -426,6 +609,7 @@ class DuplexSession:
         # Always-listening streaming Zipformer ASR (pure CPU, <2 ms/frame) — muted during echo zone
         live_text = ""
         asr_endpoint = False
+        t_zf0 = time.perf_counter()
         if self.zipformer is not None:
             if not in_echo_zone:
                 live_text, asr_endpoint = self.zipformer.accept_frame_16k(u_16k)
@@ -433,6 +617,7 @@ class DuplexSession:
                 live_text, asr_endpoint = self.zipformer.accept_frame_16k(u_16k)
             else:
                 self.zipformer.reset()
+        zipformer_ms = (time.perf_counter() - t_zf0) * 1000.0
         self.last_live_asr = live_text
 
         # Track user speech frames + raw audio buffer (NEVER record assistant's own output / echo tail!)
@@ -443,12 +628,20 @@ class DuplexSession:
         else:
             loud_user = voice_above_floor or u_rms_agc > 0.015
             if loud_user:
+                if not self._in_user_speech:
+                    self._in_user_speech = True
+                    self.user_speech_start_t_ms = self.session_t_ms
+                    self._emit_event("user_speech_start", {"mic_rms": round(u_rms_raw, 4)})
                 if len(self.utterance_raw_16k) == 0 and len(self.rolling_raw_16k) > 1:
                     self.utterance_raw_16k.extend(list(self.rolling_raw_16k)[-5:-1])
                 self.user_speech_frames += 1
                 self.user_silence_frames = 0
                 self.utterance_raw_16k.append(u_16k_raw)
             elif len(self.utterance_raw_16k) > 0:
+                if self._in_user_speech and self.user_silence_frames == 0:
+                    self._in_user_speech = False
+                    self.user_speech_end_t_ms = self.session_t_ms
+                    self._emit_event("user_speech_end", {"speech_frames": self.user_speech_frames})
                 self.user_silence_frames += 1
                 self.utterance_raw_16k.append(u_16k_raw)
             if len(self.utterance_raw_16k) > 200:
@@ -457,6 +650,7 @@ class DuplexSession:
         # Run 4-way neural DuplexTurnHead every 2 frames (160 ms)
         state = self.last_state
         probs = self.last_probs
+        turn_head_ms = 0.0
         if (
             self.turn_engine is not None
             and self.frame_idx % 2 == 0
@@ -464,9 +658,11 @@ class DuplexSession:
             and self._gpu_lock.acquire(blocking=False)
         ):
             try:
+                t_th0 = time.perf_counter()
                 wav_ctx = np.concatenate(list(self.rolling_16k), axis=0)
                 aux_arr = np.stack(list(self.aux_history), axis=0)
                 state, probs = self.turn_engine.predict(wav_ctx, aux_arr)
+                turn_head_ms = (time.perf_counter() - t_th0) * 1000.0
                 self.last_state = state
                 self.last_probs = probs
             finally:
@@ -488,6 +684,20 @@ class DuplexSession:
             if wants_yield:
                 self.yield_streak += 1
                 if self.yield_streak >= 3:
+                    spoken_ms = round(self.active_turn_spoken_frames * (1000.0 / FRAME_HZ), 1)
+                    self._emit_event(
+                        "interruption",
+                        {
+                            "turn_idx": self.active_turn_idx,
+                            "reason": "neural_yield" if self.is_4way else "rms_barge_in",
+                            "mic_rms": round(u_rms_raw, 4),
+                            "asst_rms": round(a_rms_raw, 4),
+                            "turn_state": TURN_NAMES[state],
+                            "probs": probs,
+                            "spoken_ms_before_interrupt": spoken_ms,
+                            "total_audio_ms": self.active_turn_total_audio_ms,
+                        },
+                    )
                     self._cancel_sync()
                     self.yield_streak = 0
                     self.post_speech_tail = 0
@@ -505,6 +715,8 @@ class DuplexSession:
         # Neural floor-taking (SPEAK or Zipformer endpoint, gated on >=320ms pause so we don't cut off mid-sentence)
         trigger_text: str | None = None
         trigger_audio: np.ndarray | None = None
+        trigger_reason: str = "silence_timeout"
+        live_asr_at_trigger = live_text
         has_user_input = (self.user_speech_frames >= 3) or (self.zipformer is not None and len(live_text) >= 2)
         if state == TURN_SPEAK or probs[TURN_SPEAK] >= 0.45:
             self.speak_streak += 1
@@ -512,18 +724,27 @@ class DuplexSession:
             self.speak_streak = 0
 
         if self.is_4way:
-            should_speak = has_user_input and (
-                (self.speak_streak >= 2 and self.user_silence_frames >= 4)
-                or (asr_endpoint and self.user_silence_frames >= 3)
-                or self.user_silence_frames >= 9
-            )
+            if has_user_input and self.speak_streak >= 2 and self.user_silence_frames >= 4:
+                should_speak, trigger_reason = True, "turn_head_speak"
+            elif has_user_input and asr_endpoint and self.user_silence_frames >= 4:
+                should_speak, trigger_reason = True, "zipformer_endpoint"
+            elif has_user_input and self.user_silence_frames >= 10:
+                should_speak, trigger_reason = True, "silence_timeout"
+            else:
+                should_speak = False
         else:
-            should_speak = has_user_input and (asr_endpoint or self.user_silence_frames >= 8)
+            if has_user_input and self.user_speech_frames >= 4 and asr_endpoint and self.user_silence_frames >= 2:
+                should_speak, trigger_reason = True, "zipformer_endpoint"
+            elif has_user_input and self.user_speech_frames >= 4 and self.user_silence_frames >= 4:
+                should_speak, trigger_reason = True, "silence_timeout"
+            else:
+                should_speak = False
 
         if (not in_echo_zone) and self.speak_cooldown == 0 and should_speak:
             self.speak_streak = 0
             self.user_speech_frames = 0
             self.user_silence_frames = 0
+            self._in_user_speech = False
             self.speak_cooldown = 10
             if self.utterance_raw_16k:
                 trigger_audio = np.concatenate(self.utterance_raw_16k, axis=0)
@@ -537,30 +758,52 @@ class DuplexSession:
 
         self.frame_idx += 1
         ms = (time.perf_counter() - t0) * 1000.0
+        gpu_snap = self.ctx["gpu_mon"].snapshot() if self.ctx.get("gpu_mon") else {}
         dbg = {
             "frame": self.frame_idx,
+            "t_ms": self.session_t_ms,
             "ms": round(ms, 1),
+            "resample_ms": round(resample_ms, 2),
+            "zipformer_ms": round(zipformer_ms, 2),
+            "turn_head_ms": round(turn_head_ms, 2),
             "mic_rms": round(u_rms_raw, 4),
             "asst_rms": round(a_rms_raw, 4),
+            "mic_floor": round(self.mic_floor_ema, 5),
+            "agc_gain": round(agc_gain, 2),
+            "is_speaking": is_speaking_now,
+            "in_echo_zone": in_echo_zone,
             "top_tok": TURN_NAMES[state],
             "top_p": probs[state],
             "probs": probs,
             "live_asr": live_text,
+            "gpu_util_pct": gpu_snap.get("gpu_util_pct", 0),
+            "gpu_vram_mb": gpu_snap.get("vram_used_mb", 0),
         }
-        return asst_frame_24k, trigger_text, trigger_audio, dbg
+        return asst_frame_24k, trigger_text, trigger_audio, trigger_reason, live_asr_at_trigger, dbg
 
-    async def step(self, user_frame_24k: np.ndarray) -> tuple[np.ndarray, str, bool, dict]:
-        asst_frame_24k, trigger_text, trigger_audio, dbg = await asyncio.to_thread(self._step_sync, user_frame_24k)
+    async def step(self, user_frame_24k: np.ndarray) -> tuple[np.ndarray, str, bool, list[dict[str, Any]], dict]:
+        asst_frame_24k, trigger_text, trigger_audio, trigger_reason, live_asr_at_trigger, dbg = await asyncio.to_thread(
+            self._step_sync, user_frame_24k
+        )
         if trigger_text or trigger_audio is not None:
-            self._launch_turn(user_text=trigger_text, audio_16k=trigger_audio)
+            self._launch_turn(
+                user_text=trigger_text,
+                audio_16k=trigger_audio,
+                trigger_reason=trigger_reason,
+                live_asr_at_trigger=live_asr_at_trigger,
+            )
 
         tok_delta = ""
         while self._token_out:
             tok_delta += self._token_out.popleft()
 
+        events_batch: list[dict[str, Any]] = []
+        while self._events_out:
+            events_batch.append(self._events_out.popleft())
+
         clear_now = self._pending_clear
         self._pending_clear = False
-        return asst_frame_24k, tok_delta, clear_now, dbg
+        return asst_frame_24k, tok_delta, clear_now, events_batch, dbg
 
 
 async def ws_handler(request: web.Request) -> web.WebSocketResponse:
@@ -590,36 +833,64 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                         persona=data.get("persona"),
                         temp_text=float(data.get("temp_text", 0.8)),
                     )
-                    await ws.send_json({
+                    if data.get("brain_model"):
+                        session.brain_model = str(data["brain_model"]).strip()
+                    hw = ctx["gpu_mon"].snapshot() if ctx.get("gpu_mon") else {}
+                    models_info = {
+                        "brain": session.brain_model,
+                        "mouth": mouth.model_name if mouth else "disabled",
+                        "mouth_epoch": os.environ.get("ORPHEUS_EPOCH", "epoch_5"),
+                        "voice": mouth.voice if mouth else "",
+                        "ears": whisper_asr.model_id if whisper_asr else (ctx["zipformer_repo"] if zipformer else "disabled"),
+                        "turn_head": "4-way DuplexTurnHead" if turn_engine else "Zipformer+RMS",
+                    }
+                    ready_payload = {
                         "type": "ready",
+                        "session_id": session.session_id,
                         "frame_samples": FRAME_SAMPLES,
                         "sr": SR,
                         "system_prompt": session.persona,
                         "backends": backends,
-                    })
+                        "hardware": hw,
+                        "models": models_info,
+                    }
+                    if session.recorder is not None:
+                        session.recorder.write_session_meta(ready_payload)
+                    await ws.send_json(ready_payload)
                 elif cmd == "text":
                     txt = str(data.get("text", "")).strip()
                     if txt:
-                        session._launch_turn(txt)
+                        session._launch_turn(txt, trigger_reason="manual_text")
                 elif cmd == "config":
                     if "persona" in data:
                         session.persona = str(data["persona"]).strip()
-                    await ws.send_json({"type": "config_ok"})
+                    if data.get("brain_model"):
+                        session.brain_model = str(data["brain_model"]).strip()
+                    if "temp_text" in data:
+                        session.temp_text = float(data["temp_text"])
+                    await ws.send_json({
+                        "type": "config_ok",
+                        "system_prompt": session.persona,
+                        "brain_model": session.brain_model,
+                    })
             elif msg.type == WSMsgType.BINARY:
                 u_pcm = np.frombuffer(msg.data, dtype=np.float32)
                 if u_pcm.size < FRAME_SAMPLES:
                     u_pcm = np.pad(u_pcm, (0, FRAME_SAMPLES - u_pcm.size))
                 else:
                     u_pcm = u_pcm[:FRAME_SAMPLES]
-                a_pcm, tok_delta, clear_now, dbg = await session.step(u_pcm)
+                a_pcm, tok_delta, clear_now, events_batch, dbg = await session.step(u_pcm)
                 if clear_now:
                     await ws.send_json({"type": "clear_audio", "reason": "yield"})
                 await ws.send_bytes(a_pcm.astype(np.float32).tobytes())
                 if tok_delta:
                     await ws.send_json({"type": "token", "text": tok_delta})
+                for ev in events_batch:
+                    await ws.send_json(ev)
                 await ws.send_json({"type": "stats", **dbg})
     finally:
         session._cancel_sync()
+        session.close_recorder()
     return ws
 
 
@@ -629,14 +900,18 @@ async def index_handler(_request: web.Request) -> web.FileResponse:
 
 async def health_handler(request: web.Request) -> web.Response:
     ctx = request.app["ctx"]
+    hw = ctx["gpu_mon"].snapshot() if ctx.get("gpu_mon") else {}
     return web.json_response({
         "ok": True,
         "mode": "full_duplex_12.5hz",
         "brain_url": ctx["brain_url"],
         "brain_model": ctx["brain_model"],
         "mouth_enabled": ctx.get("mouth") is not None,
+        "mouth_model": ctx["mouth"].model_name if ctx.get("mouth") else None,
+        "mouth_epoch": os.environ.get("ORPHEUS_EPOCH", "epoch_5"),
         "zipformer_enabled": bool(ctx.get("zipformer_repo")),
         "turn_head_enabled": ctx.get("turn_engine") is not None,
+        "hardware": hw,
     })
 
 
@@ -644,9 +919,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Prosody 12.5 Hz full-duplex WebSocket server")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--brain-url", default=os.environ.get("BRAIN_URL", "https://openrouter.ai/api/v1"))
-    ap.add_argument("--brain-model", default=os.environ.get("BRAIN_MODEL", "google/gemini-3-flash-preview"))
-    ap.add_argument("--brain-api-key", default=os.environ.get("BRAIN_API_KEY", os.environ.get("OPEN_ROUTER_PUBLIC_KEY")))
+    ap.add_argument("--brain-url", default=os.environ.get("BRAIN_URL", "http://127.0.0.1:8001/v1"))
+    ap.add_argument("--brain-model", default=os.environ.get("BRAIN_MODEL", "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated"))
+    ap.add_argument("--brain-api-key", default=os.environ.get("BRAIN_API_KEY", ""))
     ap.add_argument("--mouth-url", default=os.environ.get("MOUTH_URL", "http://127.0.0.1:8002"))
     ap.add_argument("--mouth-model", default="lewenberg/orpheus-3b-ruckus")
     ap.add_argument("--voice", default="ruckus")
@@ -681,12 +956,23 @@ def main() -> None:
     whisper_asr = None
     if args.whisper_asr_model:
         whisper_asr = WhisperLargeASR(args.whisper_asr_model)
+        # Warm up Blackwell CUDA encoder+decoder kernels with non-silent audio so Turn 1 isn't 15s!
+        print("[WhisperLargeASR] Warming up CUDA kernels...", flush=True)
+        rng = np.random.default_rng(0)
+        t_w0 = time.perf_counter()
+        whisper_asr.transcribe(rng.normal(0.0, 0.02, 32_000).astype(np.float32))
+        whisper_asr.transcribe(rng.normal(0.0, 0.02, 24_000).astype(np.float32))
+        print(f"[WhisperLargeASR] Warmup done in {(time.perf_counter() - t_w0)*1000:.0f}ms.", flush=True)
 
     if args.zipformer_model:
         print(f"[Zipformer] Pre-loading {args.zipformer_model}...", flush=True)
         _z = StreamingZipformerASR(args.zipformer_model)
         del _z
         print("[Zipformer] Ready.", flush=True)
+
+    gpu_mon = GPUMonitor(interval_s=2.0)
+    telemetry_dir = ROOT / "data" / "telemetry"
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
 
     app = web.Application()
     app["ctx"] = {
@@ -698,6 +984,8 @@ def main() -> None:
         "whisper_asr": whisper_asr,
         "zipformer_repo": args.zipformer_model,
         "default_prompt": default_prompt,
+        "gpu_mon": gpu_mon,
+        "telemetry_dir": telemetry_dir,
     }
     app.router.add_get("/", index_handler)
     app.router.add_get("/health", health_handler)

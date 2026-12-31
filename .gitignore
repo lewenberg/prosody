@@ -13,3 +13,8 @@ outputs/
 .cache/
 .DS_Store
 .env
+node_modules/
+app/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

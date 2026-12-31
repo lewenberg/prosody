@@ -145,15 +145,17 @@ class StreamingSNACDecoder:
         self,
         decode_fn,
         *,
-        min_first_frames: int = 4,
+        min_first_frames: int = 3,
         chunk_frames: int = 2,
         context_frames: int = 2,
+        right_context_frames: int = 1,
         crossfade_samples: int = 120,  # 5 ms at 24 kHz
     ):
         self.decode_fn = decode_fn
         self.min_first_frames = min_first_frames
         self.chunk_frames = chunk_frames
         self.context_frames = context_frames
+        self.right_context_frames = right_context_frames
         self.crossfade_samples = crossfade_samples
         self.reset()
 
@@ -168,18 +170,20 @@ class StreamingSNACDecoder:
                 self._tokens.append(tok)
 
         total_frames = len(self._tokens) // TOKENS_PER_FRAME
+        # Hold back `right_context_frames` so every streamed chunk has future conv context
+        avail_end = total_frames - self.right_context_frames
         chunks: list[np.ndarray] = []
 
         if self._emitted_frames == 0:
-            if total_frames < self.min_first_frames:
+            if avail_end < self.min_first_frames:
                 return chunks
-            chunks.append(self._decode_slice(0, total_frames))
-            self._emitted_frames = total_frames
+            chunks.append(self._decode_slice(0, avail_end, total_frames))
+            self._emitted_frames = avail_end
             return chunks
 
-        while total_frames - self._emitted_frames >= self.chunk_frames:
+        while avail_end - self._emitted_frames >= self.chunk_frames:
             end_frame = self._emitted_frames + self.chunk_frames
-            chunks.append(self._decode_slice(self._emitted_frames, end_frame))
+            chunks.append(self._decode_slice(self._emitted_frames, end_frame, total_frames))
             self._emitted_frames = end_frame
         return chunks
 
@@ -187,23 +191,26 @@ class StreamingSNACDecoder:
         total_frames = len(self._tokens) // TOKENS_PER_FRAME
         if total_frames <= self._emitted_frames:
             return None
-        audio = self._decode_slice(self._emitted_frames, total_frames)
+        audio = self._decode_slice(self._emitted_frames, total_frames, total_frames)
         self._emitted_frames = total_frames
         return audio
 
-    def _decode_slice(self, start_frame: int, end_frame: int) -> np.ndarray:
+    def _decode_slice(self, start_frame: int, end_frame: int, total_frames: int) -> np.ndarray:
         ctx_start = max(0, start_frame - self.context_frames)
-        tok_slice = self._tokens[ctx_start * TOKENS_PER_FRAME : end_frame * TOKENS_PER_FRAME]
+        ctx_end = min(total_frames, end_frame + self.right_context_frames)
+        tok_slice = self._tokens[ctx_start * TOKENS_PER_FRAME : ctx_end * TOKENS_PER_FRAME]
         full_audio = self.decode_fn(tok_slice)
 
-        # Keep only the newly emitted frames after the overlap context.
-        ctx_frames = start_frame - ctx_start
+        # Keep only [start_frame : end_frame], trimming both left and right overlap context.
+        ctx_left = start_frame - ctx_start
         new_frames = end_frame - start_frame
-        samples_per_frame = len(full_audio) / max(1, ctx_frames + new_frames)
-        cut_start = int(round(ctx_frames * samples_per_frame))
-        out = full_audio[cut_start:].copy()
+        total_slice_frames = max(1, ctx_end - ctx_start)
+        samples_per_frame = len(full_audio) / total_slice_frames
+        cut_start = int(round(ctx_left * samples_per_frame))
+        cut_end = int(round((ctx_left + new_frames) * samples_per_frame))
+        out = full_audio[cut_start:cut_end].copy()
 
-        # Apply short Hann crossfade at chunk boundary to eliminate clicks.
+        # Apply short linear crossfade at chunk boundary to eliminate clicks.
         if self._prev_tail is not None and len(out) >= self.crossfade_samples:
             cf = min(self.crossfade_samples, len(self._prev_tail), len(out))
             fade_in = np.linspace(0.0, 1.0, cf, dtype=np.float32)

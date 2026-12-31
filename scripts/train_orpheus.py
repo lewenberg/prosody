@@ -147,9 +147,17 @@ def main() -> None:
             args.base_model,
             dtype=torch.bfloat16,
             attn_implementation=attn_impl,
+            use_kernels=False,
         )
     except Exception:
-        model = AutoModelForCausalLM.from_pretrained(args.base_model, dtype=torch.bfloat16)
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                args.base_model, dtype=torch.bfloat16, attn_implementation="sdpa", use_kernels=False
+            )
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(
+                args.base_model, dtype=torch.bfloat16, attn_implementation="sdpa"
+            )
 
     model.config.use_cache = False
     model.gradient_checkpointing_enable()
