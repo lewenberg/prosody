@@ -79,7 +79,11 @@ export default function App() {
   const [sessionId, setSessionId] = useState<string>("");
   const [hw, setHw] = useState<HardwareInfo | null>(null);
   const [models, setModels] = useState<ModelsInfo | null>(null);
-  const [persona, setPersona] = useState<string>(() => localStorage.getItem("prosody_system_prompt") || "");
+  const [defaultPrompt, setDefaultPrompt] = useState<string>("");
+  const [persona, setPersona] = useState<string>(() => {
+    localStorage.removeItem("prosody_system_prompt");
+    return localStorage.getItem("prosody_system_prompt_v2") || "";
+  });
   const [promptSavedMsg, setPromptSavedMsg] = useState("");
   const [tempText, setTempText] = useState(0.8);
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
@@ -448,7 +452,7 @@ export default function App() {
 
   function applyLiveConfig(nextPersona?: string) {
     const p = nextPersona ?? persona;
-    localStorage.setItem("prosody_system_prompt", p);
+    localStorage.setItem("prosody_system_prompt_v2", p);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "config", persona: p, temp_text: tempText }));
     } else {
@@ -456,6 +460,32 @@ export default function App() {
       setTimeout(() => setPromptSavedMsg(""), 1800);
     }
   }
+
+  function resetDefaultPrompt() {
+    if (!defaultPrompt) return;
+    setPersona(defaultPrompt);
+    localStorage.removeItem("prosody_system_prompt");
+    localStorage.removeItem("prosody_system_prompt_v2");
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "config", persona: defaultPrompt, temp_text: tempText }));
+      setPromptSavedMsg("Reset to default (applied live)");
+    } else {
+      setPromptSavedMsg("Reset to default");
+    }
+    setTimeout(() => setPromptSavedMsg(""), 1800);
+  }
+
+  useEffect(() => {
+    fetch("/local-api/default-prompt")
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.prompt) {
+          setDefaultPrompt(data.prompt);
+          setPersona((prev) => (prev ? prev : data.prompt));
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   async function setTurnApproved(sid: string, turnIdx: number, next: 1 | -1 | null) {
     if (!sid) return;
@@ -1033,9 +1063,14 @@ export default function App() {
                 <span className="center-title">System Prompt (Live Control)</span>
                 {promptSavedMsg && <span className="section-sub">{promptSavedMsg}</span>}
               </div>
-              <button className="solid-btn" onClick={() => applyLiveConfig()}>
-                Apply Live
-              </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="ghost-btn" onClick={resetDefaultPrompt}>
+                  Reset Default
+                </button>
+                <button className="solid-btn" onClick={() => applyLiveConfig()}>
+                  Apply Live
+                </button>
+              </div>
             </div>
             <div className="prompt-pane">
               <textarea

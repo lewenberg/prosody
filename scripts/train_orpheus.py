@@ -118,6 +118,7 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--max-seq-len", type=int, default=3072)
     parser.add_argument("--use-8bit-adam", action="store_true", help="Use bitsandbytes AdamW8bit to save VRAM")
+    parser.add_argument("--use-paged-8bit-adam", action="store_true", help="Use bitsandbytes PagedAdamW8bit (fits 3B full BF16 on 16GB GPU)")
     parser.add_argument("--hf-repo", default=None, help="Optional HF repo to upload checkpoints to")
     parser.add_argument("--sample-voice", default="ruckus", help="Voice prefix for per-epoch eval audio sample")
     parser.add_argument(
@@ -163,7 +164,11 @@ def main() -> None:
     model.gradient_checkpointing_enable()
     model.to(device).train()
 
-    if args.use_8bit_adam:
+    if args.use_paged_8bit_adam:
+        import bitsandbytes as bnb
+
+        optimizer = bnb.optim.PagedAdamW8bit(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    elif args.use_8bit_adam:
         import bitsandbytes as bnb
 
         optimizer = bnb.optim.AdamW8bit(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -188,12 +193,14 @@ def main() -> None:
     for epoch in range(1, args.epochs + 1):
         optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
+        running_micro = 0
         for step, batch in enumerate(train_loader, 1):
             batch = {k: v.to(device) for k, v in batch.items()}
             out = model(**batch)
             loss = out.loss / args.grad_accum
             loss.backward()
             running_loss += float(out.loss.item())
+            running_micro += 1
 
             if step % args.grad_accum == 0 or step == len(train_loader):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -203,7 +210,7 @@ def main() -> None:
                 global_step += 1
 
                 if global_step % 10 == 0 or global_step == total_steps:
-                    avg_loss = running_loss / min(step, args.grad_accum)
+                    avg_loss = running_loss / max(1, running_micro)
                     lr_now = scheduler.get_last_lr()[0]
                     print(
                         f"epoch {epoch}/{args.epochs} | step {global_step}/{total_steps} | "
@@ -211,6 +218,7 @@ def main() -> None:
                         flush=True,
                     )
                     running_loss = 0.0
+                    running_micro = 0
 
         val_msg = ""
         if val_loader:
@@ -218,7 +226,7 @@ def main() -> None:
             val_msg = f" | val_loss={val_loss:.4f}"
 
         ckpt_dir = args.output_dir / f"epoch_{epoch}"
-        model.save_pretrained(ckpt_dir)
+        model.save_pretrained(ckpt_dir, max_shard_size="10GB")
         tokenizer.save_pretrained(ckpt_dir)
         print(f"Saved {ckpt_dir}{val_msg}", flush=True)
 
@@ -242,6 +250,7 @@ def main() -> None:
                 repo_id=args.hf_repo,
                 path_in_repo=f"epoch_{epoch}",
                 repo_type="model",
+                delete_patterns="*",
             )
             if sample_wav is not None and sample_wav.is_file():
                 api.upload_file(

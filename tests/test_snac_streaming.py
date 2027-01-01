@@ -61,19 +61,31 @@ def test_streaming_snac_decoder_emits_and_flushes():
         n_frames = len(tokens) // 7
         return np.ones(n_frames * 2048, dtype=np.float32) * 0.5
 
-    dec = StreamingSNACDecoder(fake_decode, min_first_frames=4, chunk_frames=2, context_frames=2)
+    dec = StreamingSNACDecoder(
+        fake_decode,
+        min_first_frames=4,
+        chunk_frames=2,
+        context_frames=2,
+        right_context_frames=1,
+        crossfade_samples=120,
+        tail_fade_samples=960,
+        trailing_silence_samples=3840,
+    )
     frames_7 = [BASE_OFFSET + i for i in range(7 * 7)]  # 7 frames total
 
-    chunks = dec.push_tokens(frames_7[: 7 * 3])
-    assert chunks == []  # waiting for min_first_frames=4
+    chunks = dec.push_tokens(frames_7[: 7 * 4])
+    assert chunks == []  # avail_end=3 < min_first_frames=4 (1 frame held for right context)
 
-    chunks = dec.push_tokens(frames_7[7 * 3 : 7 * 6])
-    assert len(chunks) == 1  # emitted frames 0..6
-    assert len(chunks[0]) == 6 * 2048
+    chunks = dec.push_tokens(frames_7[7 * 4 : 7 * 6])
+    assert len(chunks) == 1  # emitted frames 0..5 minus 120 held crossfade samples
+    assert len(chunks[0]) == 5 * 2048 - 120
 
-    assert dec.push_tokens(frames_7[7 * 6 :]) == []  # 1 frame < chunk_frames=2
+    assert dec.push_tokens(frames_7[7 * 6 :]) == []  # 1 new avail frame < chunk_frames=2
     tail = dec.flush()
-    assert tail is not None and len(tail) == 2048
+    assert tail is not None
+    # Remaining 2 frames + 120 held samples + 3840 trailing silence pad
+    assert len(tail) == 2 * 2048 + 120 + 3840
+    assert abs(float(tail[-1])) < 1e-6  # clean silent ending
 
 
 def test_clean_for_orpheus_normalizes_to_training_charset():

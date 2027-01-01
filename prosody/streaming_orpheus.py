@@ -77,10 +77,10 @@ class StreamingOrpheusMouth:
         model_name: str = "lewenberg/orpheus-3b-ruckus",
         tokenizer_path: str | None = None,
         voice: str = "ruckus",
-        temperature: float = 0.50,
-        top_p: float = 0.85,
+        temperature: float = 0.45,
+        top_p: float = 0.82,
         repetition_penalty: float = 1.1,
-        max_tokens: int = 1200,
+        max_tokens: int = 2048,
         snac_device: str | None = None,
     ):
         self.vllm_url = vllm_url.rstrip("/")
@@ -93,11 +93,14 @@ class StreamingOrpheusMouth:
 
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path or model_name)
-        except ValueError:
-            from huggingface_hub import hf_hub_download
-            from transformers import PreTrainedTokenizerFast
-            tok_file = hf_hub_download(tokenizer_path or model_name, "tokenizer.json")
-            self.tokenizer = PreTrainedTokenizerFast(tokenizer_file=tok_file)
+        except Exception:
+            try:
+                from huggingface_hub import hf_hub_download
+                from transformers import PreTrainedTokenizerFast
+                tok_file = hf_hub_download(tokenizer_path or model_name, "tokenizer.json")
+                self.tokenizer = PreTrainedTokenizerFast(tokenizer_file=tok_file)
+            except Exception:
+                self.tokenizer = AutoTokenizer.from_pretrained("canopylabs/orpheus-3b-0.1-pretrained")
         self.snac = SNACCodec(device=snac_device)
         # Warm up SNAC CUDA kernels at startup so Turn 1 never hits a 5s JIT freeze
         try:

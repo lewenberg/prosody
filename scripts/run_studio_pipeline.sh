@@ -18,20 +18,30 @@ CENTROID="$REPO/characters/ruckus/voiceprint/voiceprint_centroid.npy"
 MODE="${1:-prep}"
 
 if [[ "$MODE" == "prep" || "$MODE" == "all" ]]; then
-  echo "=== [1/2] Batch Demucs + wespeaker studio Ruckus extraction ==="
+  echo "=== [1/2] Batch Run-2 Studio Ruckus extraction (raw 5.1 FC + MossFormer2_SE_48K + VAD tail + wespeaker) ==="
   python3 -u "$REPO/scripts/batch_extract_ruckus.py" \
     --audio-root "$AUDIO_ROOT" \
     --centroid "$CENTROID" \
     --out-dir "$CLIPS_DIR" \
-    --threshold 0.68
+    --threshold 0.68 \
+    --raw-bg-ratio 0.08 \
+    --max-bg-ratio 0.28 \
+    --max-noise-floor 0.004 \
+    --tail-pad-ms 250 \
+    --min-next-gap-ms 220
 
-  echo "=== [2/2] Pre-tokenizing SNAC 24 kHz train/val JSONL ==="
+  echo "=== [2/2] Pre-tokenizing SNAC 24 kHz train/val JSONL (with 300ms trailing silence pad) ==="
   python3 -u "$REPO/scripts/prep_dataset.py" \
     --input-dir "$CLIPS_DIR" \
     --output-dir "$SNAC_DIR" \
     --speaker ruckus \
     --tokenizer canopylabs/orpheus-3b-0.1-pretrained \
     --skip-asr \
+    --lead-silence-ms 60 \
+    --trailing-silence-ms 300 \
+    --fade-in-ms 15 \
+    --fade-out-ms 35 \
+    --max-noise-floor 0.004 \
     --val-count 30
   echo "=== PREP COMPLETE: $SNAC_DIR ==="
 fi

@@ -207,6 +207,19 @@ export function telemetryPlugin(): Plugin {
         if (!url.startsWith("/local-api/")) return next();
 
         try {
+          // GET /local-api/default-prompt — read original characters/ruckus/system_prompt.md
+          if (req.method === "GET" && url === "/local-api/default-prompt") {
+            const promptPath = path.resolve(__dirname, "..", "..", "characters", "ruckus", "system_prompt.md");
+            let prompt = "";
+            if (fs.existsSync(promptPath)) {
+              const raw = fs.readFileSync(promptPath, "utf-8");
+              const m = raw.match(/```text\s*\n([\s\S]*?)\n```/);
+              prompt = m ? m[1].trim() : raw.trim();
+            }
+            sendJson(res, 200, { prompt });
+            return;
+          }
+
           const d = getDb();
           const u = new URL(url, "http://localhost");
           const pathname = u.pathname;

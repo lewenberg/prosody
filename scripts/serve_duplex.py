@@ -338,9 +338,17 @@ class DuplexSession:
         audio_16k: np.ndarray | None = None,
         trigger_reason: str = "manual_text",
         live_asr_at_trigger: str = "",
+        is_greeting: bool = False,
     ) -> None:
-        if (not user_text or not user_text.strip()) and (audio_16k is None or audio_16k.size == 0):
-            return
+        if not is_greeting:
+            if (not user_text or not user_text.strip()) and (audio_16k is None or audio_16k.size == 0):
+                return
+            if audio_16k is not None and audio_16k.size > 0 and not (user_text and user_text.strip()):
+                aud_rms = float(np.sqrt(np.mean(audio_16k * audio_16k) + 1e-10))
+                aud_peak = float(np.max(np.abs(audio_16k)))
+                if aud_rms < 0.009 or aud_peak < 0.055:
+                    print(f"[TurnGate] Dropped quiet audio rms={aud_rms:.4f} peak={aud_peak:.4f}", flush=True)
+                    return
         self._cancel_sync()
         self._pending_clear = False
         self._cancel_event.clear()
@@ -351,8 +359,8 @@ class DuplexSession:
         self.active_turn_spoken_frames = 0
         self.active_turn_total_audio_ms = 0.0
         self.active_turn_start_t_ms = self.session_t_ms
-        t_u_start = self.user_speech_start_t_ms
-        t_u_end = self.user_speech_end_t_ms or self.session_t_ms
+        t_u_start = None if is_greeting else self.user_speech_start_t_ms
+        t_u_end = self.session_t_ms if is_greeting else (self.user_speech_end_t_ms or self.session_t_ms)
         self.user_speech_start_t_ms = None
         self.user_speech_end_t_ms = None
         self._emit_event(
@@ -371,6 +379,7 @@ class DuplexSession:
                 t_user_speech_end_ms=t_u_end,
                 user_text=user_text,
                 audio_16k=audio_16k,
+                is_greeting=is_greeting,
             )
         )
 
@@ -380,33 +389,55 @@ class DuplexSession:
         t_user_speech_end_ms: float,
         user_text: str | None = None,
         audio_16k: np.ndarray | None = None,
+        is_greeting: bool = False,
     ) -> None:
         t_start = time.perf_counter()
         whisper_asr: WhisperLargeASR | None = self.ctx.get("whisper_asr")
         stt_tag = ""
         asr_ms: float | None = None
         asr_audio_ms: float | None = round(audio_16k.size / 16000.0 * 1000.0, 1) if audio_16k is not None else None
-        if audio_16k is not None and whisper_asr is not None:
-            t_asr = time.perf_counter()
-            transcribed = await asyncio.to_thread(whisper_asr.transcribe, audio_16k)
-            asr_ms = round((time.perf_counter() - t_asr) * 1000.0, 1)
-            if self._cancel_event.is_set():
+        if is_greeting:
+            user_text = ""
+            self._emit_event(
+                "asr_done",
+                {"turn_idx": turn_idx, "asr_ms": 0.0, "asr_audio_ms": 0.0, "user_text": ""},
+            )
+            self._token_out.append("\n[Ruckus]: ")
+            messages = [
+                {"role": "system", "content": self.persona},
+                {
+                    "role": "user",
+                    "content": "(The user just connected to the voice call. Start the conversation right now by greeting them first in 1 to 2 short, punchy sentences in character as Uncle Ruckus.)",
+                },
+            ]
+        else:
+            if audio_16k is not None and whisper_asr is not None:
+                aud_rms = float(np.sqrt(np.mean(audio_16k * audio_16k) + 1e-10))
+                t_asr = time.perf_counter()
+                transcribed = await asyncio.to_thread(whisper_asr.transcribe, audio_16k)
+                asr_ms = round((time.perf_counter() - t_asr) * 1000.0, 1)
+                if self._cancel_event.is_set():
+                    return
+                # Reject common Whisper silence hallucinations on low-energy room noise
+                norm_txt = re.sub(r"[^a-z\s]", "", (transcribed or "").lower()).strip()
+                if aud_rms < 0.018 and norm_txt in {"hey", "so", "yes", "okay", "ok", "thank you", "thanks", "you", "bye", "um", "uh", "hmm"}:
+                    print(f"[TurnGate] Dropped low-energy Whisper hallucination {transcribed!r} (rms={aud_rms:.4f})", flush=True)
+                    transcribed = ""
+                # When GPU Whisper is enabled, never fall back to mangled Zipformer text
+                user_text = transcribed
+                stt_tag = f" ({asr_ms:.0f}ms)"
+            user_text = (user_text or "").strip()
+            self._emit_event(
+                "asr_done",
+                {"turn_idx": turn_idx, "asr_ms": asr_ms, "asr_audio_ms": asr_audio_ms, "user_text": user_text},
+            )
+            if not user_text:
+                self.pcm_q.mark_turn_finished()
                 return
-            # When GPU Whisper is enabled, never fall back to mangled Zipformer text
-            user_text = transcribed
-            stt_tag = f" ({asr_ms:.0f}ms)"
-        user_text = (user_text or "").strip()
-        self._emit_event(
-            "asr_done",
-            {"turn_idx": turn_idx, "asr_ms": asr_ms, "asr_audio_ms": asr_audio_ms, "user_text": user_text},
-        )
-        if not user_text:
-            self.pcm_q.mark_turn_finished()
-            return
 
-        self._token_out.append(f"\n[You{stt_tag}]: {user_text}\n[Ruckus]: ")
-        self.history.append({"role": "user", "content": user_text})
-        messages = [{"role": "system", "content": self.persona}] + self.history[-12:]
+            self._token_out.append(f"\n[You{stt_tag}]: {user_text}\n[Ruckus]: ")
+            self.history.append({"role": "user", "content": user_text})
+            messages = [{"role": "system", "content": self.persona}] + self.history[-12:]
 
         mouth: StreamingOrpheusMouth | None = self.ctx.get("mouth")
         if mouth is not None:
@@ -604,7 +635,7 @@ class DuplexSession:
         # Adaptive noise floor & AGC (boosts quiet built-in laptop mics for Zipformer + TurnHead)
         if (not is_speaking_now) and u_rms_raw < self.mic_floor_ema * 2.0 + 0.0015:
             self.mic_floor_ema = 0.96 * self.mic_floor_ema + 0.04 * u_rms_raw
-        voice_above_floor = u_rms_raw > max(0.003, self.mic_floor_ema * 2.5)
+        voice_above_floor = u_rms_raw > max(0.012, self.mic_floor_ema * 3.5)
         if voice_above_floor and not is_speaking_now:
             self.mic_peak_ema = max(0.006, 0.92 * self.mic_peak_ema + 0.08 * u_rms_raw)
 
@@ -651,7 +682,7 @@ class DuplexSession:
             self.user_speech_frames = 0
             self.user_silence_frames = 0
         else:
-            loud_user = voice_above_floor or u_rms_agc > 0.015
+            loud_user = voice_above_floor
             if loud_user:
                 if not self._in_user_speech:
                     self._in_user_speech = True
@@ -753,7 +784,7 @@ class DuplexSession:
                 should_speak, trigger_reason = True, "turn_head_speak"
             elif has_user_input and asr_endpoint and self.user_silence_frames >= 4:
                 should_speak, trigger_reason = True, "zipformer_endpoint"
-            elif has_user_input and self.user_silence_frames >= 10:
+            elif has_user_input and self.user_silence_frames >= 6:
                 should_speak, trigger_reason = True, "silence_timeout"
             else:
                 should_speak = False
@@ -882,6 +913,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     if session.recorder is not None:
                         session.recorder.write_session_meta(ready_payload)
                     await ws.send_json(ready_payload)
+                    if cmd == "start":
+                        session._launch_turn(trigger_reason="assistant_greeting", is_greeting=True)
                 elif cmd == "text":
                     txt = str(data.get("text", "")).strip()
                     if txt:
@@ -969,8 +1002,8 @@ def main() -> None:
             vllm_url=args.mouth_url,
             model_name=args.mouth_model,
             voice=args.voice,
-            temperature=0.50,
-            top_p=0.85,
+            temperature=0.55,
+            top_p=0.88,
             repetition_penalty=1.1,
         )
 

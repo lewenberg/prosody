@@ -135,10 +135,12 @@ class SNACCodec:
 
 
 class StreamingSNACDecoder:
-    """Sliding-window streaming SNAC decoder with overlap context and 5 ms Hann crossfade.
+    """Sliding-window streaming SNAC decoder with true overlap crossfade and clean tail release.
 
     Decodes every `chunk_frames` new SNAC frames (default 2 frames = 14 tokens = ~170 ms)
-    once `min_first_frames` (default 4 frames = 28 tokens = ~340 ms) have arrived.
+    once `min_first_frames` (default 3 frames = 21 tokens = ~256 ms) have arrived.
+    Holds back `crossfade_samples` at the end of each non-final chunk and crossfades them
+    against the exact same time region decoded in the next chunk (zero double-played audio).
     """
 
     def __init__(
@@ -150,6 +152,8 @@ class StreamingSNACDecoder:
         context_frames: int = 2,
         right_context_frames: int = 1,
         crossfade_samples: int = 120,  # 5 ms at 24 kHz
+        tail_fade_samples: int = 960,  # 40 ms smooth cosine fade-out on turn end
+        trailing_silence_samples: int = 3840,  # 160 ms (2x 80 ms frames) clean release pad
     ):
         self.decode_fn = decode_fn
         self.min_first_frames = min_first_frames
@@ -157,12 +161,14 @@ class StreamingSNACDecoder:
         self.context_frames = context_frames
         self.right_context_frames = right_context_frames
         self.crossfade_samples = crossfade_samples
+        self.tail_fade_samples = tail_fade_samples
+        self.trailing_silence_samples = trailing_silence_samples
         self.reset()
 
     def reset(self) -> None:
         self._tokens: list[int] = []
         self._emitted_frames: int = 0
-        self._prev_tail: np.ndarray | None = None
+        self._held_tail: np.ndarray | None = None
 
     def push_tokens(self, new_tokens: Iterable[int]) -> list[np.ndarray]:
         for tok in new_tokens:
@@ -177,25 +183,47 @@ class StreamingSNACDecoder:
         if self._emitted_frames == 0:
             if avail_end < self.min_first_frames:
                 return chunks
-            chunks.append(self._decode_slice(0, avail_end, total_frames))
+            chunks.append(self._decode_slice(0, avail_end, total_frames, is_final=False))
             self._emitted_frames = avail_end
             return chunks
 
         while avail_end - self._emitted_frames >= self.chunk_frames:
             end_frame = self._emitted_frames + self.chunk_frames
-            chunks.append(self._decode_slice(self._emitted_frames, end_frame, total_frames))
+            chunks.append(self._decode_slice(self._emitted_frames, end_frame, total_frames, is_final=False))
             self._emitted_frames = end_frame
         return chunks
 
     def flush(self) -> np.ndarray | None:
         total_frames = len(self._tokens) // TOKENS_PER_FRAME
         if total_frames <= self._emitted_frames:
-            return None
-        audio = self._decode_slice(self._emitted_frames, total_frames, total_frames)
+            if self._held_tail is None or len(self._held_tail) == 0:
+                return None
+            out = self._held_tail.copy()
+            self._held_tail = None
+            return self._finish_tail(out)
+        audio = self._decode_slice(self._emitted_frames, total_frames, total_frames, is_final=True)
         self._emitted_frames = total_frames
         return audio
 
-    def _decode_slice(self, start_frame: int, end_frame: int, total_frames: int) -> np.ndarray:
+    def _finish_tail(self, audio: np.ndarray) -> np.ndarray:
+        if self.tail_fade_samples > 1 and len(audio) > 1:
+            n_fade = min(self.tail_fade_samples, len(audio))
+            fade = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n_fade, dtype=np.float32)))
+            audio = audio.copy()
+            audio[-n_fade:] *= fade
+        if self.trailing_silence_samples > 0:
+            pad = np.zeros(self.trailing_silence_samples, dtype=np.float32)
+            audio = np.concatenate([audio, pad], axis=0)
+        return audio
+
+    def _decode_slice(
+        self,
+        start_frame: int,
+        end_frame: int,
+        total_frames: int,
+        *,
+        is_final: bool = False,
+    ) -> np.ndarray:
         ctx_start = max(0, start_frame - self.context_frames)
         ctx_end = min(total_frames, end_frame + self.right_context_frames)
         tok_slice = self._tokens[ctx_start * TOKENS_PER_FRAME : ctx_end * TOKENS_PER_FRAME]
@@ -208,16 +236,29 @@ class StreamingSNACDecoder:
         samples_per_frame = len(full_audio) / total_slice_frames
         cut_start = int(round(ctx_left * samples_per_frame))
         cut_end = int(round((ctx_left + new_frames) * samples_per_frame))
-        out = full_audio[cut_start:cut_end].copy()
+        body = full_audio[cut_start:cut_end].copy()
 
-        # Apply short linear crossfade at chunk boundary to eliminate clicks.
-        if self._prev_tail is not None and len(out) >= self.crossfade_samples:
-            cf = min(self.crossfade_samples, len(self._prev_tail), len(out))
-            fade_in = np.linspace(0.0, 1.0, cf, dtype=np.float32)
-            out[:cf] = self._prev_tail[-cf:] * (1.0 - fade_in) + out[:cf] * fade_in
+        # True overlap crossfade: blend held tail from previous chunk with the exact same
+        # pre-boundary time region decoded with fresh context in `full_audio`.
+        if self._held_tail is not None and len(self._held_tail) > 0:
+            cf = len(self._held_tail)
+            if cut_start >= cf:
+                overlap_new = full_audio[cut_start - cf : cut_start]
+                fade_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, cf, dtype=np.float32)))
+                blended = self._held_tail * (1.0 - fade_in) + overlap_new * fade_in
+                out = np.concatenate([blended, body], axis=0)
+            else:
+                out = np.concatenate([self._held_tail, body], axis=0)
+            self._held_tail = None
+        else:
+            out = body
 
-        if len(out) >= self.crossfade_samples:
-            self._prev_tail = out[-self.crossfade_samples :].copy()
+        if is_final:
+            return self._finish_tail(out)
+
+        if self.crossfade_samples > 0 and len(out) > self.crossfade_samples:
+            self._held_tail = out[-self.crossfade_samples :].copy()
+            return out[: -self.crossfade_samples]
         return out
 
 

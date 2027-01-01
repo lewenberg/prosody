@@ -63,7 +63,21 @@ Using per-turn SQLite telemetry (`app/data/telemetry.sqlite`), sample-aligned 24
 
 ---
 
-## 5. Next Latency & Quality Wins
+## 5. Training Run #2 (Clean Data + Streaming Audio Fixes)
+
+Diagnosed from live RTX PRO 6000 session `02319dd23e4e.wav` (Qwen4-35B-A3B Brain + `epoch_3` Mouth):
+- **Static root causes:** `epoch_3` overfit onto residual `htdemucs` hiss (`p10` noise floor jumped **17×** from `0.0002` in `epoch_1/2` to `0.0034` in `epoch_3`); browser `worklet.ts` used naive linear interpolation (24 kHz → 48 kHz aliasing); `StreamingSNACDecoder` double-blended `_prev_tail` on chunk boundaries.
+- **Abrupt end-of-turn "nip" root causes:** `max_tokens=1200` (`14.59 s`) hard-cut longer turns mid-word (Turns 10–12); Run #1 sliced clips at `SRT end + 0.08 s` (`< 1` SNAC frame) with zero trailing silence before `EOS_ID`; `flush()` had no tail fade-out.
+- **Data-prep fixes implemented for Run #2 (5 epochs):**
+  1. [`scripts/batch_extract_ruckus.py`](scripts/batch_extract_ruckus.py): Use Demucs as an **SNR filter** (`bg_ratio = rms(no_vocals)/rms(vocals)`) — slice **raw untouched studio FLAC / 5.1 FC** when `bg_ratio <= 0.08`, drop heavy music (`> 0.28`) and noisy clips (`p10 > 0.004`), refine boundaries via 20 ms vocal-energy tail tracking (`+250 ms` natural vocal release), and drop clips cut off by adjacent SRT cues (`< 220 ms` gap) or high-energy hard cuts.
+  2. [`scripts/prep_dataset.py`](scripts/prep_dataset.py): Apply `15 ms` / `35 ms` cosine edge fades + prepend `60 ms` and append **`300 ms` clean trailing silence** before SNAC encoding so Orpheus learns natural word decay before `EOS_ID`.
+  3. [`scripts/run_studio_pipeline.sh`](scripts/run_studio_pipeline.sh): Wired all Run #2 flags into `prep` + 5-epoch `train`.
+- **Inference fixes implemented:**
+  1. [`prosody/snac_codec.py`](prosody/snac_codec.py): True held-tail overlap-add cosine crossfade (zero double-played audio), `40 ms` cosine fade-out + `160 ms` clean trailing silence on `flush()`.
+  2. [`prosody/streaming_orpheus.py`](prosody/streaming_orpheus.py): Bumped `max_tokens` `1200 → 2048` (~25 s) and tightened default sampling (`temperature=0.45`, `top_p=0.82`).
+  3. [`app/src/worklet.ts`](app/src/worklet.ts): Replaced linear 24 kHz → 48 kHz upsampling with 4-tap Catmull-Rom cubic interpolation + chunk-boundary history.
+
+## 6. Next Latency & Quality Wins
 
 1. **Bigger Unfiltered Brain on 96 GB RTX PRO 6000 Blackwell:** Replace 8B Llama with a much smarter unfiltered MoE / 24B–32B+ model (e.g. `Qwen3-30B-A3B` abliterated MoE for 200+ tok/s speed + 30B wit, or `Mistral-Small-24B` / `Llama-3.3-70B` abliterated FP8).
 2. **Restore Neural 12.5 Hz Turn Head:** Replace fallback `320 ms` silence timeout with `conformer_turn_4way.pt` (on HF) or `freeze_omni_turn_4way.pt` (on persistent volume `69061933`) to shave another `150–250 ms` off end-of-speech detection and enable natural neural barge-in (`YIELD`).

@@ -16,6 +16,7 @@ class DuplexProcessor extends AudioWorkletProcessor {
     this.outPrimed = false;
     this.idleCallbacks = 0;
     this.jitterTarget = 1; // 80 ms initial jitter buffer (safe with single-pass Orpheus)
+    this.outHist = [0, 0]; // 2-sample history for 4-tap Catmull-Rom cubic upsampling (no aliasing/boundary clicks)
     this.port.onmessage = (e) => {
       if (e.data && e.data.type === 'clear') {
         this.outQueue = [];
@@ -23,6 +24,7 @@ class DuplexProcessor extends AudioWorkletProcessor {
         this.outPos = 0;
         this.outPrimed = false;
         this.idleCallbacks = 0;
+        this.outHist = [0, 0];
         return;
       }
       const chunk24k = new Float32Array(e.data);
@@ -36,14 +38,42 @@ class DuplexProcessor extends AudioWorkletProcessor {
       if (Math.abs(this.ratio - 1.0) < 1e-4) {
         up = chunk24k;
       } else {
-        const outLen = Math.round(chunk24k.length * this.ratio);
+        const n = chunk24k.length;
+        const outLen = Math.round(n * this.ratio);
         up = new Float32Array(outLen);
+        const h0 = this.outHist[0];
+        const h1 = this.outHist[1];
+        const sampleAt = (idx) => {
+          if (idx === -2) return h0;
+          if (idx === -1) return h1;
+          if (idx < 0) return h0;
+          if (idx >= n) return chunk24k[n - 1];
+          return chunk24k[idx];
+        };
         for (let i = 0; i < outLen; i++) {
           const src = i / this.ratio;
           const i0 = Math.floor(src);
-          const i1 = Math.min(chunk24k.length - 1, i0 + 1);
-          const frac = src - i0;
-          up[i] = chunk24k[i0] * (1 - frac) + chunk24k[i1] * frac;
+          const t = src - i0;
+          const y0 = sampleAt(i0 - 1);
+          const y1 = sampleAt(i0);
+          const y2 = sampleAt(i0 + 1);
+          const y3 = sampleAt(i0 + 2);
+          // 4-tap Catmull-Rom cubic spline (eliminates linear-interp high-freq imaging static)
+          const t2 = t * t;
+          const t3 = t2 * t;
+          up[i] = 0.5 * (
+            (2 * y1) +
+            (-y0 + y2) * t +
+            (2 * y0 - 5 * y1 + 4 * y2 - y3) * t2 +
+            (-y0 + 3 * y1 - 3 * y2 + y3) * t3
+          );
+        }
+        if (n >= 2) {
+          this.outHist[0] = chunk24k[n - 2];
+          this.outHist[1] = chunk24k[n - 1];
+        } else if (n === 1) {
+          this.outHist[0] = this.outHist[1];
+          this.outHist[1] = chunk24k[0];
         }
       }
       if (this.outQueue.length > 30) this.outQueue.shift();

@@ -88,6 +88,11 @@ def main() -> None:
     parser.add_argument("--min-sec", type=float, default=1.5)
     parser.add_argument("--max-sec", type=float, default=20.0)
     parser.add_argument("--min-rms", type=float, default=0.005)
+    parser.add_argument("--max-noise-floor", type=float, default=0.004, help="Drop clips with high quiet-frame static floor (p10 20ms RMS)")
+    parser.add_argument("--lead-silence-ms", type=float, default=60.0, help="Clean silence prepended before speech")
+    parser.add_argument("--trailing-silence-ms", type=float, default=300.0, help="Clean silence appended after vocal decay so Orpheus learns natural endings")
+    parser.add_argument("--fade-in-ms", type=float, default=15.0)
+    parser.add_argument("--fade-out-ms", type=float, default=35.0)
     parser.add_argument("--val-count", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -114,10 +119,32 @@ def main() -> None:
             skipped += 1
             continue
 
+        # Drop clips with high background static/hiss floor (p10 of 20 ms frame RMS)
+        step20 = int(0.02 * SAMPLE_RATE)
+        n20 = len(wav) // step20
+        if n20 >= 5 and args.max_noise_floor > 0:
+            frms = np.sqrt(np.mean(wav[: n20 * step20].reshape(n20, step20) ** 2, axis=1) + 1e-12)
+            if float(np.percentile(frms, 10)) > args.max_noise_floor:
+                skipped += 1
+                continue
+
         # Peak-normalize gently to -1 dBFS without compressing dynamic yelling/muttering.
         peak = float(np.max(np.abs(wav)))
         if peak > 0.98:
             wav = wav * (0.95 / peak)
+
+        # Apply smooth cosine edge fades + clean lead/trailing silence so Orpheus learns
+        # natural vocal release instead of snapping off mid-consonant at EOS_ID.
+        fi = min(len(wav) // 4, int(args.fade_in_ms / 1000.0 * SAMPLE_RATE))
+        fo = min(len(wav) // 4, int(args.fade_out_ms / 1000.0 * SAMPLE_RATE))
+        if fi > 1:
+            wav[:fi] *= 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fi, dtype=np.float32)))
+        if fo > 1:
+            wav[-fo:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fo, dtype=np.float32)))
+        lead_pad = np.zeros(int(args.lead_silence_ms / 1000.0 * SAMPLE_RATE), dtype=np.float32)
+        tail_pad = np.zeros(int(args.trailing_silence_ms / 1000.0 * SAMPLE_RATE), dtype=np.float32)
+        wav = np.concatenate([lead_pad, wav, tail_pad], axis=0)
+        dur = len(wav) / SAMPLE_RATE
 
         out_wav = clean_dir / f"{src.stem}.wav"
         sf.write(str(out_wav), wav, SAMPLE_RATE, subtype="PCM_16")
